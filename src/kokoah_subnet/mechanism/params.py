@@ -22,8 +22,8 @@ class Params:
     smoothing: float = 0.3  # today's weight in the daily smoothing (70/30): before `no_smoothing_from` for the credit
     # from `no_smoothing_from` on (spec 7.1): a day's fee credit counts in full on that day only, never carried into
     # later days. The smoothed credit built before it keeps counting for `legacy_days` days, (1 - smoothing) less each
-    # day, and is gone after them. A day on which nobody trades pays by the last day that had trading. Every validator
-    # switches on that day, whenever it updated
+    # day, and is gone after them. A day on which nobody trades and no earlier credit is left pays by the credit of
+    # the last day that had trading. Every validator switches on that day, if it updated before scoring it
     no_smoothing_from: str = "2026-11-30"
     legacy_days: int = 14
     # the two pools: the whole miner emission is paid out, nothing is capped or burned

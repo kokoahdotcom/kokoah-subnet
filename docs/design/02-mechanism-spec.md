@@ -169,10 +169,10 @@ L_i,d  = 0                                 from D + 14 (2026-12-14)
 
 From `D` on, a day's fees count in full on that day and nothing of them is carried into later days. Before it they
 were worth 30% that day, 21% the next, 15% the day after; what was still due of them on `D` is paid over the 14
-days from `D`, 30% less each day (all but 0.7% of it), and is gone from 2026-12-14. Over time every dollar of fees
-is counted once. Each day is scored by its own rule, so every validator scores every day the same whenever it
-updated. `L` is kept in the state as `Φ̂` from `D` on, and falls by `1 − α` for every day since the state was last
-advanced (a day closed by announcement included, §14). Scalpers and market makers earn credit on every fill like everyone else:
+days from `D`, 30% less each day (all but 0.7% of it), and is gone from 2026-12-14. Each day is scored by its own
+rule, so every validator that updated before scoring `D` scores every day the same. `L` is kept in the state as `Φ̂`
+from `D` on, and falls by `1 − α` for every day since the state was last advanced, counted from `D − 1` at the
+earliest (a day closed by announcement included, §14). Scalpers and market makers earn credit on every fill like everyone else:
 the fee is the same on every order, so a dollar of maker fees is worth exactly a dollar of taker fees to the
 subnet's revenue, and the credit says so.
 
@@ -192,8 +192,8 @@ weight: the skill pool takes the whole pool. Nobody with any weight: the day goe
 
 **A day without trading (from 2026-11-30).** A day on which no eligible miner has any volume weight (nobody traded
 and no earlier credit is left) pays the volume pool by the last day from 2026-11-30 on that had trading: each
-eligible miner's weight is its `Φ̂` of that day, kept in its state. A day with trading by any eligible miner replaces
-these weights (a miner that has none that day, or is not scored that day, keeps none); a fresh identity (§9a) never
+eligible miner's weight is its credit `Φ` of that day (never the earlier credit `L`), kept in its state. A day with
+trading by any eligible miner replaces these weights (a miner that has none that day, or is not scored that day, keeps none); a fresh identity (§9a) never
 inherits one. Only when no such day exists either does the day go to the fallback hotkey. The
 volume pool is linear in fees paid, so splitting an account or merging accounts changes nothing in it.
 

@@ -181,11 +181,11 @@ through the whole day, for the skill reward, and a day's return is measured over
 maker and taker alike. From 30 November 2026 a day's credit counts in full on that day only and nothing of it carries
 into later days. Before then the credit was smoothed (30% of a day's fees counted that day, 21% the next, 15% the day
 after, and so on); what was still due of it is paid alongside the new days' credit, 30% less each day, from 30
-November to 13 December, and is gone from 14 December. Every dollar of fees is counted once.
+November to 13 December, and is gone from 14 December.
 
 **The volume reward.** Four fifths of the day's miner emission is shared among eligible miners in proportion to their
 fee credit of the day: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
-among them). A day on which nobody trades (and no earlier credit is left) pays by the last day that had trading.
+among them). A day on which nobody trades (and no earlier credit is left) pays by the fees of the last day that had trading.
 Because the share is linear in fees paid, splitting one account into many or merging many into one
 changes nothing.
 
@@ -201,7 +201,7 @@ with what weight:
 - **The skill score.** From the same returns: is the edge statistically real (the probabilistic Sharpe ratio of the
   last 60 days since the link), and are recent gains clearly larger than recent losses (a recency-weighted
   gain-to-pain ratio of the last 30 days, halved if two or more days in the last 60 lost more than 10%)? The two are
-  multiplied, smoothed like the credit, and scaled so that a strong trader scores 1. Only the part above a luck floor
+  multiplied, smoothed (30% today, 70% the running figure), and scaled so that a strong trader scores 1. Only the part above a luck floor
   of 0.25 counts.
 - **Participation.** The skill weight grows with the account's eligible Kokoah perpetual volume over the last 30 days, up to
   $1 million; beyond that, more volume adds nothing to the skill reward.

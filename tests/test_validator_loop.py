@@ -463,7 +463,7 @@ async def test_no_smoothing_from_its_day(tmp_path: Path) -> None:
     credit = row["credited_credit"] * row["credit_factor"]
     assert credit > 0 and row["phi_hat"] == pytest.approx(credit) and row["legacy_credit"] == 0.0
     state = store.states_before("2026-10-22")[HK_A]
-    assert state.phi_hat == 0.0 and state.last_weight == pytest.approx(record.phi_hat)
+    assert state.phi_hat == 0.0 and state.last_weight == pytest.approx(credit) == pytest.approx(record.phi_hat)
     await hl.close()
     (tmp_path / "before").mkdir()
     cfg, store, hl, chain, _, _ = _setup(tmp_path / "before")

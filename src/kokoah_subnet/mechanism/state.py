@@ -31,8 +31,8 @@ class MinerState:
     qual_notional: float = 0.0
     address: str | None = None  # the bound address the credit was earned with
     registered_block: int | None = None  # the hotkey's registration the credit was earned under
-    # from `no_smoothing_from` on: the volume weight of the last day that had trading (0 for a miner without one that
-    # day); a day without any volume weight pays by it
+    # from `no_smoothing_from` on: the credit of the last day that had trading (0 for a miner without any that day;
+    # never the earlier smoothed credit, which is gone after `legacy_days`); a day without any volume weight pays by it
     last_weight: float = 0.0
 
     def paid_window(self, day_index: int | None = None, days: int = 60) -> float:
@@ -49,13 +49,15 @@ class MinerState:
 
 def legacy_credit(state: MinerState, params: Params, day_index: int) -> float:
     """The credit smoothed before `no_smoothing_from` that still counts on `day_index` (a day from it on): the
-    state's `phi_hat` less `smoothing` for each day since the state was last advanced, so on the k-th day from
-    `no_smoothing_from` it is (1 - smoothing)^k of the smoothed credit the day before it; none after `legacy_days`
-    days (spec 7.1)."""
+    state's `phi_hat` less `smoothing` for each day since the state was last advanced (counted from the day before
+    `no_smoothing_from` at the earliest, as the days before it are smoothed by their own rule), so on the k-th day
+    from `no_smoothing_from` it is (1 - smoothing)^k of the smoothed credit the day before it; none after
+    `legacy_days` days (spec 7.1)."""
     first = (date.fromisoformat(params.no_smoothing_from) - date.fromisoformat(params.day_zero)).days
     if day_index >= first + params.legacy_days or state.phi_hat <= 0:
         return 0.0
-    steps = day_index - state.last_day if state.last_day is not None and state.last_day < day_index else 1
+    since = max(state.last_day if state.last_day is not None else day_index - 1, first - 1)
+    steps = max(1, day_index - since)
     return state.phi_hat * (1 - params.smoothing) ** steps
 
 

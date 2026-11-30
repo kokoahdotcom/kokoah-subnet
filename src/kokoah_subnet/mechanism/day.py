@@ -104,7 +104,7 @@ class MinerRecord:
     qualified_at_ms: int | None
     identity_reset: str | None
     # the volume weight the day was paid by: the smoothed credit before `no_smoothing_from`; from it on, today's
-    # credit plus `legacy_credit`, or on a day without any, the last trading day's weight (spec 7.1)
+    # credit plus `legacy_credit`, or on a day without any, the last trading day's credit (spec 7.1)
     phi_hat: float
     legacy_credit: float  # the credit smoothed before `no_smoothing_from` still counting today
     fee_hat: float
@@ -280,8 +280,8 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
 
     skill_weights = {w.m.hotkey: w.weight for w in work}
     volume_weights = {w.m.hotkey: w.phi_hat for w in work if w.eligible}
-    # from `no_smoothing_from` on: a day with trading sets every miner's last weight; a day without any volume weight
-    # (nobody traded and no earlier credit is left) pays by the last day that had trading
+    # from `no_smoothing_from` on: a day with trading sets every miner's last weight, the day's own credit; a day
+    # without any volume weight (nobody traded and no earlier credit is left) pays by the last day that had trading
     traded = flat and any(w.new_credit > 0 for w in work if w.eligible)
     if flat and not any(v > 0 for v in volume_weights.values()):
         for w in work:
@@ -291,7 +291,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
 
     records: list[MinerRecord] = []
     states: dict[str, MinerState] = dict(inputs.states)
-    if traded:  # the last weight is the day's weights only: a hotkey not scored today has none
+    if traded:  # the last weight is the day's credit only: a hotkey not scored today has none
         scored = {w.m.hotkey for w in work}
         states = {hk: s if hk in scored else replace(s, last_weight=0.0) for hk, s in states.items()}
     for w in work:
@@ -361,7 +361,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
             qual_notional=q.notional,
             address=w.m.address,
             registered_block=w.m.registered_block or w.state.registered_block,
-            last_weight=(w.phi_hat if w.eligible else 0.0) if traded else w.state.last_weight,
+            last_weight=(w.new_credit if w.eligible else 0.0) if traded else w.state.last_weight,
         )
 
     return DayResult(inputs.day_index, allocation, records, states)

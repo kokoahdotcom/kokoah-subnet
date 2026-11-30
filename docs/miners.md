@@ -166,8 +166,8 @@ nothing extra: the reward is proportional to fees.
 
 Before 30 November a day's fees counted 30% on the day, 21% the next day, 15% the day after, and so on. What was
 still due of them is paid alongside the new days' fees, 30% less each day, from 30 November to 13 December, and is
-gone from 14 December. A day on which nobody trades (and no earlier credit is left) pays by the last day that had
-trading.
+gone from 14 December. A day on which nobody trades (and no earlier credit is left) pays by the fees of the last day
+that had trading.
 
 **Skill reward: 20%.** Shared among miners who prove a real trading record:
 
