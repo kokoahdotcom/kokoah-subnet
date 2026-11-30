@@ -1236,6 +1236,7 @@ async def collect_and_score(
                 "fills": r.fees.fills,
                 "closed_pnl": r.fees.closed_pnl,
                 "phi_hat": r.phi_hat,
+                "legacy_credit": r.legacy_credit,
                 "fee_hat": r.fee_hat,
                 "confidence": r.confidence,
                 "quality": r.quality,

@@ -1,6 +1,6 @@
 """The two pools, the pay and the weights (specification sections 5 and 6).
 
-The day's miner emission `A` is split into a volume pool (`volume_share`, shared by eligible smoothed builder fees)
+The day's miner emission `A` is split into a volume pool (`volume_share`, shared by the eligible volume weights)
 and a skill pool (`skill_share`, shared by skill weight). Nothing is capped and nothing is burned: when nobody has a
 skill weight the skill pool joins the volume pool, and only a day with no weight at all goes to the fallback hotkey.
 """
@@ -48,7 +48,7 @@ def allocate(
     params: Params,
     pool_alpha: float | None = None,
 ) -> Allocation:
-    """`volume_weights`: eligible smoothed builder fees by hotkey; `skill_weights`: skill weights by hotkey."""
+    """`volume_weights`: eligible volume weights by hotkey (`day.score_day`); `skill_weights`: skill weights."""
     pool = params.miner_pool_alpha if pool_alpha is None else pool_alpha
     has_volume = any(v > 0 for v in volume_weights.values())
     has_skill = any(v > 0 for v in skill_weights.values())

@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-SPEC_VERSION = "7.0"
+SPEC_VERSION = "7.1"
 
 
 @dataclass(frozen=True)
@@ -19,9 +19,15 @@ class Params:
     # have paid and still be a Kokoah fill (a lower fee counts too). Credit is always the fee each fill actually paid
     builder_fee_rate: float = 0.00045
     maker_credit: float = 1.0  # maker fills earn their builder fee in full (the fee is charged on both)
-    smoothing: float = 0.3  # today's weight in the daily smoothing (70/30)
+    smoothing: float = 0.3  # today's weight in the daily smoothing (70/30): before `no_smoothing_from` for the credit
+    # from `no_smoothing_from` on (spec 7.1): a day's fee credit counts in full on that day only, never carried into
+    # later days. The smoothed credit built before it keeps counting for `legacy_days` days, (1 - smoothing) less each
+    # day, and is gone after them. A day on which nobody trades and no earlier credit is left pays by the credit of
+    # the last day that had trading. Every validator switches on that day, if it updated before scoring it
+    no_smoothing_from: str = "2026-11-30"
+    legacy_days: int = 14
     # the two pools: the whole miner emission is paid out, nothing is capped or burned
-    volume_share: float = 0.80  # shared by eligible smoothed builder fees
+    volume_share: float = 0.80  # shared by the eligible volume weights (the day's builder fees, spec 7.1)
     skill_share: float = 0.20  # shared by skill weight; empty: joins the volume pool
     # skill score (section 7)
     return_cap: float = 0.10
@@ -104,6 +110,8 @@ class Params:
     def __post_init__(self) -> None:
         if not 0 < self.smoothing <= 1:
             raise ValueError("smoothing must be in (0, 1]")
+        if self.legacy_days < 0:
+            raise ValueError("legacy_days must be non-negative")
         if abs(self.volume_share + self.skill_share - 1.0) > 1e-9 or min(self.volume_share, self.skill_share) < 0:
             raise ValueError("volume_share + skill_share must be 1, both non-negative")
         if self.builder_fee_rate <= 0:
@@ -153,6 +161,10 @@ class Params:
     def gate_mean_equity_for(self, day: str) -> float:
         """The activity gates' least mean account value on `day` (spec 7.0: lower from `no_floor_from` on)."""
         return self.gate_mean_equity_from_usd if day >= self.no_floor_from else self.gate_mean_equity_usd
+
+    def no_smoothing(self, day: str) -> bool:
+        """Whether `day`'s fee credit counts on that day only (spec 7.1), not smoothed into later days."""
+        return day >= self.no_smoothing_from
 
     def spot_counts(self, day: str) -> bool:
         """Whether `day`'s spot fills count for the volume pool (spec 6.9)."""

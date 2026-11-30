@@ -2,6 +2,7 @@
 
 import random
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -220,3 +221,144 @@ def test_accounts_that_trade_alike_each_keep_their_own_skill_weight() -> None:
     ra, rb = score_day(inputs, DEFAULT).records
     assert ra.skill_weight > 0 and ra.skill_weight == pytest.approx(ra.skill_adjusted * ra.volume_factor)
     assert rb.skill_weight == pytest.approx(ra.skill_weight)
+
+
+# spec 7.1: from 2026-11-30 (day index 42) a day's credit counts that day only; the credit smoothed before it fades
+S = 42
+assert DEFAULT.day_of(S) == DEFAULT.no_smoothing_from
+
+
+def day_ms(day_index: int) -> int:
+    return DAY0 + (day_index - 1) * 86_400_000  # DAY0 is day index 1
+
+
+def eligible(hotkey: str, address: str) -> MinerInputs:
+    return MinerInputs(hotkey, address, avg_equity_usd=20_000.0)
+
+
+def test_the_day_before_still_smooths() -> None:
+    states = {"hkA": MinerState(phi_hat=1000.0, qualified=True, address=A, last_day=S - 2)}
+    fills = taker_fills(A, 10, 10_000.0, day_ms(S - 1))
+    res = score_day(DayInputs(S - 1, 1.0, fills, [eligible("hkA", A)], states), DEFAULT)
+    r = res.records[0]
+    assert r.phi_hat == pytest.approx(0.7 * 1000.0 + 0.3 * r.credited.credit) and r.legacy_credit == 0.0
+    assert res.states["hkA"].phi_hat == pytest.approx(r.phi_hat) and res.states["hkA"].last_weight == 0.0
+
+
+def test_from_the_day_credit_counts_in_full_that_day_only_and_the_old_credit_fades() -> None:
+    states = {
+        "hkA": MinerState(phi_hat=1000.0, qualified=True, address=A, last_day=S - 1),  # earlier credit, no trades
+        "hkB": MinerState(qualified=True, address=B, last_day=S - 1),  # trades from the day on
+    }
+    fills = taker_fills(B, 10, 100_000.0, day_ms(S))
+    res = score_day(DayInputs(S, 1.0, fills, [eligible("hkA", A), eligible("hkB", B)], states), DEFAULT)
+    ra, rb = res.records
+    credit = rb.credited.credit
+    assert credit == pytest.approx(10 * 100_000.0 * DEFAULT.builder_fee_rate)
+    assert ra.legacy_credit == pytest.approx(700.0) and ra.phi_hat == pytest.approx(700.0)
+    assert rb.legacy_credit == 0.0 and rb.phi_hat == pytest.approx(credit)  # in full, not 30%
+    pool = DEFAULT.miner_pool_alpha
+    assert ra.volume_pay_alpha == pytest.approx(pool * 700.0 / (700.0 + credit))
+    assert rb.volume_pay_alpha == pytest.approx(pool * credit / (700.0 + credit))
+    # nothing of today's credit is carried: B's state holds no credit, A's the faded earlier credit
+    assert res.states["hkB"].phi_hat == 0.0 and res.states["hkA"].phi_hat == pytest.approx(700.0)
+    # the last weights are the day's own credit, never the earlier credit
+    assert res.states["hkA"].last_weight == 0.0 and res.states["hkB"].last_weight == pytest.approx(credit)
+
+    # the next day nobody trades: B earns nothing, A's earlier credit pays alone, 30% less again
+    nxt = score_day(DayInputs(S + 1, 1.0, [], [eligible("hkA", A), eligible("hkB", B)], res.states), DEFAULT)
+    na, nb = nxt.records
+    assert na.phi_hat == pytest.approx(490.0) and nb.phi_hat == 0.0 and nb.volume_pay_alpha == 0.0
+    assert na.volume_pay_alpha == pytest.approx(pool)
+    assert nxt.states["hkB"].last_weight == pytest.approx(credit)  # a day without trading keeps the last weights
+
+
+def test_the_old_credit_is_gone_after_fourteen_days_and_a_quiet_day_pays_by_the_last_trading_day() -> None:
+    states = {
+        "hkA": MinerState(phi_hat=1000.0, qualified=True, address=A, last_day=S - 1),
+        "hkB": MinerState(qualified=True, address=B, last_day=S - 1),
+    }
+    miners = [eligible("hkA", A), eligible("hkB", B)]
+    for d in range(S, S + DEFAULT.legacy_days):
+        fills = taker_fills(B, 4, 10_000.0, day_ms(d)) if d == S + 3 else []  # B trades once, on the fourth day
+        res = score_day(DayInputs(d, 1.0, fills, miners, states), DEFAULT)
+        ra = res.records[0]
+        assert ra.legacy_credit == pytest.approx(1000.0 * 0.7 ** (d - S + 1))
+        states = res.states
+    # day 14 of the rule: the earlier credit is gone, quiet days too; nobody trades, so the day pays by the fourth
+    # day's credit, which was B's alone
+    quiet = score_day(DayInputs(S + 14, 1.0, [], miners, states), DEFAULT)
+    qa, qb = quiet.records
+    assert qa.legacy_credit == 0.0 and quiet.states["hkA"].phi_hat == 0.0
+    credit_b = 4 * 10_000.0 * DEFAULT.builder_fee_rate  # B was qualified: all four trades earn credit
+    assert qa.phi_hat == 0.0 and qa.volume_pay_alpha == 0.0 and qb.phi_hat == pytest.approx(credit_b)
+    pool = DEFAULT.miner_pool_alpha
+    assert qb.volume_pay_alpha == pytest.approx(pool)
+    assert quiet.allocation.burn_alpha == 0.0
+    # a quiet day after it pays the same way; a day with trading replaces the weights
+    again = score_day(DayInputs(S + 15, 1.0, [], miners, quiet.states), DEFAULT)
+    assert again.records[1].volume_pay_alpha == pytest.approx(qb.volume_pay_alpha)
+    traded = score_day(
+        DayInputs(S + 16, 1.0, taker_fills(A, 4, 10_000.0, day_ms(S + 16)), miners, quiet.states), DEFAULT
+    )
+    assert traded.records[0].volume_pay_alpha == pytest.approx(pool) and traded.states["hkB"].last_weight == 0.0
+
+
+def test_the_last_weight_never_passes_to_a_fresh_identity_or_an_absent_hotkey() -> None:
+    states = {
+        "hkA": MinerState(qualified=True, address=A, last_weight=50.0, last_day=S + 19),
+        "hkB": MinerState(qualified=True, address=B, last_weight=50.0, last_day=S + 19),
+        "hkGone": MinerState(qualified=True, address="0xdead", last_weight=50.0, last_day=S + 19),
+    }
+    # B moved to a new address: a fresh identity, so it never inherits the last weight; A alone is paid
+    c = "0xcccc000000000000000000000000000000000003"
+    res = score_day(DayInputs(S + 20, 1.0, [], [eligible("hkA", A), eligible("hkB", c)], states), DEFAULT)
+    ra, rb = res.records
+    assert rb.identity_reset == "address changed" and rb.volume_pay_alpha == 0.0
+    assert ra.volume_pay_alpha == pytest.approx(DEFAULT.miner_pool_alpha)
+    assert res.states["hkGone"].last_weight == 50.0  # not scored, untouched on a day without trading
+    # a day with trading: the hotkey not scored loses its last weight
+    traded = score_day(
+        DayInputs(S + 21, 1.0, taker_fills(A, 4, 10_000.0, day_ms(S + 21)), [eligible("hkA", A)], states), DEFAULT
+    )
+    assert traded.states["hkGone"].last_weight == 0.0 and traded.states["hkA"].last_weight > 0
+
+
+def test_no_weight_at_all_still_goes_to_the_fallback() -> None:
+    states = {"hkA": MinerState(qualified=True, address=A, last_day=S + 19)}
+    res = score_day(DayInputs(S + 20, 1.0, [], [eligible("hkA", A)], states), DEFAULT)
+    assert res.allocation.burn_alpha == pytest.approx(DEFAULT.miner_pool_alpha) and res.weights("burn") == {"burn": 1.0}
+
+
+def test_a_skipped_day_fades_the_old_credit_too() -> None:
+    from kokoah_subnet.mechanism import DayFees, advance
+
+    s = MinerState(phi_hat=1000.0, fee_hat=10.0, qualified=True, address=A, last_day=S - 1, last_weight=5.0)
+    out = advance(s, DayFees.zero(), 0.0, 0.0, DEFAULT, day_index=S)
+    assert out.phi_hat == pytest.approx(700.0) and out.last_weight == 5.0 and out.fee_hat == pytest.approx(7.0)
+    # two days later without an advance in between: two steps
+    assert advance(out, DayFees.zero(), 0.0, 0.0, DEFAULT, day_index=S + 2).phi_hat == pytest.approx(343.0)
+
+
+def test_a_hotkey_not_scored_just_before_the_day_fades_from_the_day_before_it() -> None:
+    # last scored four days before the rule's first day: the days before it are smoothed by their own rule, so the
+    # first day still pays 0.7 of the credit, as for a miner scored the day before
+    states = {"hkA": MinerState(phi_hat=1000.0, qualified=True, address=A, last_day=S - 4)}
+    res = score_day(DayInputs(S, 1.0, [], [eligible("hkA", A)], states), DEFAULT)
+    assert res.records[0].legacy_credit == pytest.approx(700.0)
+    later = score_day(DayInputs(S + 3, 1.0, [], [eligible("hkA", A)], states), DEFAULT)
+    assert later.records[0].legacy_credit == pytest.approx(1000.0 * 0.7**4)
+
+
+def test_a_day_closed_by_announcement_fades_the_old_credit(tmp_path: Path) -> None:
+    from kokoah_subnet.validator.skip import skip_day
+    from kokoah_subnet.validator.store import Store
+
+    store = Store(tmp_path / "v.sqlite")
+    before = DEFAULT.day_of(S - 1)
+    store.put_states({"hkA": MinerState(phi_hat=1000.0, qualified=True, address=A, last_day=S - 1)}, day=before)
+    skip_day(store, DEFAULT.day_of(S), S, "burn", "never published", DEFAULT)
+    state = store.states_before(DEFAULT.day_of(S + 1))["hkA"]
+    assert state.phi_hat == pytest.approx(700.0) and state.last_day == S
+    res = score_day(DayInputs(S + 1, 1.0, [], [eligible("hkA", A)], {"hkA": state}), DEFAULT)
+    assert res.records[0].legacy_credit == pytest.approx(490.0)

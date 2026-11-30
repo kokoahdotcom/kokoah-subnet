@@ -453,6 +453,27 @@ async def test_no_floor_from_its_day(tmp_path: Path) -> None:
     await hl.close()
 
 
+async def test_no_smoothing_from_its_day(tmp_path: Path) -> None:
+    """Spec 7.1: from `no_smoothing_from` on, the day's credit is the volume weight in full and none of it is carried;
+    the record has the weight and the earlier credit in it, the stored state the last weight."""
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, no_smoothing_from=DAY))
+    record = {r.hotkey: r for r in result.records}[HK_A]
+    row = next(m for m in store.miner_days(HK_A) if m["day"] == DAY)
+    credit = row["credited_credit"] * row["credit_factor"]
+    assert credit > 0 and row["phi_hat"] == pytest.approx(credit) and row["legacy_credit"] == 0.0
+    state = store.states_before("2026-10-22")[HK_A]
+    assert state.phi_hat == 0.0 and state.last_weight == pytest.approx(credit) == pytest.approx(record.phi_hat)
+    await hl.close()
+    (tmp_path / "before").mkdir()
+    cfg, store, hl, chain, _, _ = _setup(tmp_path / "before")
+    await collect_and_score(cfg, DAY, store, hl, chain, DEFAULT)
+    row = next(m for m in store.miner_days(HK_A) if m["day"] == DAY)
+    assert row["phi_hat"] == pytest.approx(0.3 * row["credited_credit"] * row["credit_factor"])
+    assert store.states_before("2026-10-22")[HK_A].last_weight == 0.0
+    await hl.close()
+
+
 async def test_whole_value_from_its_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """From spec 6.7's day on, an account's value is its whole value: a unified account keeps its collateral in spot,
     so its perps value says little. Eligible on $10,300 though its perps value is $4,000; a spot token's gain is money

@@ -1,7 +1,7 @@
-# Kokoah subnet incentive mechanism: complete specification (v7.0)
+# Kokoah subnet incentive mechanism: complete specification (v7.1)
 
 Self-contained. Every symbol is defined here. The whole miner emission goes to miners every day: 80% shared by the
-eligible smoothed builder fees each miner paid (§5), 20% shared by skill weight among miners who prove a trading
+builder fees each eligible miner paid that day (§4, §5), 20% shared by skill weight among miners who prove a trading
 record (§7a). Nothing is capped or burned in normal operation. The volume pool pays every miner in proportion to the
 builder fees it pays, and every builder fee funds the buyback (§10, §11). The skill pool is protected against luck
 by an entry test (a probabilistic Sharpe ratio of at least 0.95 over the record since joining, from 30 days up to
@@ -49,7 +49,7 @@ goes to the buyback too; that happens outside the mechanism and never changes a 
 | `f` | a fill of miner `i` carrying the Kokoah builder code; `n_f` notional (USD), `t_f` 1 if taker (`crossed`), `b_f = n_f × fee` the builder fee (`builderFee`), `fee_f` the fill's total fee field (Hyperliquid's fee plus `b_f`; negative Hyperliquid part means a rebate) | |
 | `fee` | builder fee rate per fill (credit is the fee each fill paid) | 0.00045 (0.045%) |
 | `c_m` | maker fee credit (taker is 1.0); kept as a parameter, set to 1 since the builder fee is charged on maker fills too | 1.0 |
-| `α` | daily smoothing weight of today's value, for credit, fees and skill | 0.3 |
+| `α` | daily smoothing weight of today's value, for credit (before 2026-11-30, §4), fees and skill | 0.3 |
 | `E_d`, `flows_d` | end-of-day account value of the bound address: its whole value as the exchange records it, spot included, unrealized included (§9a); net money moved in that day | |
 | `p_d` | conversion rate for day `d`: the mean pool rate (TAO per alpha) at 20 blocks anchored to the scored day (the day's start block snapped to a tempo boundary, then one block per 1/20 of the day; identical for every validator) times the day's mean TAO/USD, the mean close of the exchange's hourly TAO-perpetual candles | |
 | `g'_i` | skill score in [0, 1] (§7) | |
@@ -152,15 +152,27 @@ Removed before anything is computed:
    for 30 days it and the addresses its owner controls (§14a) take no part in the skill pool. These rules protect
    the leaderboard's integrity.
 
-## 4. Daily fee credit, smoothed
+## 4. Daily fee credit
 
 ```
 Φ_i,d  = Σ_{f on day d}  b_f × ( t_f + (1 − t_f) × c_m )          with c_m = 1: the builder fee paid, maker or taker
-Φ̂_i,d  = (1 − α) × Φ̂_i,d−1 + α × Φ_i,d                            70/30 smoothing; Φ̂ = 0 at the binding
 ```
 
-A day's fees are worth 30% today, 21% tomorrow, 15% the day after; the weights sum to 1, so over time every
-dollar of fees is counted exactly once. Scalpers and market makers earn credit on every fill like everyone else:
+The volume weight `Φ̂_i,d`, with `D` = 2026-11-30:
+
+```
+Φ̂_i,d  = Φ_i,d + L_i,d                                      from D on: the day's credit in full, on that day only
+L_i,d  = (1 − α)^(d − D + 1) × Φ̂_i,D−1   for D ≤ d < D + 14   the credit smoothed before D, fading out
+L_i,d  = 0                                 from D + 14 (2026-12-14)
+Φ̂_i,d  = (1 − α) × Φ̂_i,d−1 + α × Φ_i,d    before D           70/30 smoothing; Φ̂ = 0 at the binding
+```
+
+From `D` on, a day's fees count in full on that day and nothing of them is carried into later days. Before it they
+were worth 30% that day, 21% the next, 15% the day after; what was still due of them on `D` is paid over the 14
+days from `D`, 30% less each day (all but 0.7% of it), and is gone from 2026-12-14. Each day is scored by its own
+rule, so every validator that updated before scoring `D` scores every day the same. `L` is kept in the state as `Φ̂`
+from `D` on, and falls by `1 − α` for every day since the state was last advanced, counted from `D − 1` at the
+earliest (a day closed by announcement included, §14). Scalpers and market makers earn credit on every fill like everyone else:
 the fee is the same on every order, so a dollar of maker fees is worth exactly a dollar of taker fees to the
 subnet's revenue, and the credit says so.
 
@@ -176,7 +188,13 @@ pay_i        = volume_pay_i + skill_pay_i
 ```
 
 Nobody with skill weight: the skill pool joins the volume pool. Nobody with eligible fees but someone with skill
-weight: the skill pool takes the whole pool. Nobody with any weight: the day goes to the fallback hotkey (§1). The
+weight: the skill pool takes the whole pool. Nobody with any weight: the day goes to the fallback hotkey (§1).
+
+**A day without trading (from 2026-11-30).** A day on which no eligible miner has any volume weight (nobody traded
+and no earlier credit is left) pays the volume pool by the last day from 2026-11-30 on that had trading: each
+eligible miner's weight is its credit `Φ` of that day (never the earlier credit `L`), kept in its state. A day with
+trading by any eligible miner replaces these weights (a miner that has none that day, or is not scored that day, keeps none); a fresh identity (§9a) never
+inherits one. Only when no such day exists either does the day go to the fallback hotkey. The
 volume pool is linear in fees paid, so splitting an account or merging accounts changes nothing in it.
 
 ## 6. Pay is not capped
@@ -330,7 +348,7 @@ the identity lasts.
 **An ineligible day.**
 
 ```
-Φ_i,d = 0 and Σ fee_f = 0 for the smoothing        Φ̂ and F̂ decay by 0.7, nothing is added
+Φ_i,d = 0 and Σ fee_f = 0 for the smoothing        Φ̂ (from 2026-11-30 L) and F̂ decay by 0.7, nothing is added
 miner i is left out of Σ_j score_j                 it takes no share, so it dilutes nobody
 pay_i,d = 0                                        the eligible miners share the pool without it
 ```
@@ -360,7 +378,7 @@ The owner buys back and burns alpha with the collected fees on a cadence of thei
 
 ## 11. The volume pool
 
-The volume pool pays each eligible miner in proportion to its smoothed builder fees, so every fee dollar is worth the
+The volume pool pays each eligible miner in proportion to the builder fees it paid that day (§4), so every fee dollar is worth the
 same to every miner, and splitting or merging accounts changes nothing (the pool is linear in fees). Volume between
 two bound accounts and self-matches inside a cluster never count (§3); the skill pool is reserved for a proven edge
 (§7a). Every builder fee paid funds the buyback (§10).
@@ -371,8 +389,9 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 |---|---|
 | builder fee | 0.045% per fill; credit is the fee each fill paid; spot fills (charged on sells) from 2026-11-27, for the volume pool only |
 | maker credit | 1.0 (the builder fee is charged on maker fills) |
-| smoothing `α` | 0.3, for credit, total fees and skill |
-| pools | 80% volume (eligible smoothed builder fees), 20% skill (skill weight); an empty skill pool joins the volume pool; no caps; nothing burned unless no miner has weight |
+| smoothing `α` | 0.3, for total fees and skill, and for credit before 2026-11-30 |
+| credit from 2026-11-30 | the day's credit counts on that day only; the credit smoothed before then fades out over 14 days, gone from 2026-12-14; a day without any volume weight pays by the last day that had trading |
+| pools | 80% volume (eligible builder fees of the day), 20% skill (skill weight); an empty skill pool joins the volume pool; no caps; nothing burned unless no miner has weight |
 | skill score | confidence 60 days (PSR, benchmark Sharpe 0.03, ≥ 10 days), quality 30 days (gain-to-pain, half-life 10 days), blow-ups 60 days; `g'` full at g = 0.65; returns capped ±10% a day |
 | skill pool | luck floor 0.25; volume factor full at $1M of credited Kokoah perpetual notional over 30 days; entry test PSR ≥ 0.95 over the returns since joining, at least 30, the last 90 at most; record weight 0.8 at 30 days rising evenly to 1 at 90; each account on its own record; verified agents ×1.1 |
 | activity gates | ≥ 10 round trips, ≥ 7 active days (perpetual fills), mean equity ≥ $100 ($500 before 2026-11-27; 30 days), for the skill pool |
@@ -389,7 +408,7 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 
 ## 13. Worked examples
 
-**Two traders, one with a proven record.** Equal smoothed builder fees today. A has 90 days of strong returns and
+**Two traders, one with a proven record.** Equal builder fees today. A has 90 days of strong returns and
 passes the entry test with `s × v` = 0.8 (`r` = 1); B has none. Volume pool: 1,180.8 alpha each. Skill pool: all 590.4 alpha
 to A. A is paid 1,771.2 alpha, B 1,180.8; nothing is burned.
 
@@ -399,7 +418,7 @@ volume pool is split by fees alone.
 
 ## 14. Account switching and migration
 
-A miner's smoothed credit, skill and pay history belong to the binding. Migration to a new address is allowed
+A miner's credit, skill and pay history belong to the binding. Migration to a new address is allowed
 once per 60 days by a message signed by the old address, the new address and the hotkey; skill, pay history and
 penalties carry over, while credit and qualification start from zero (§9a) and the entry test's record starts with
 the new address (§7a). A fresh binding starts from zero. Clusters (§3) cover linked addresses. The chain keeps
@@ -418,9 +437,9 @@ before the hotkey's current registration block never counts again.
   the new registration block (§7a). Its binding from the earlier registration no longer counts: it publishes its
   binding again, which is accepted if the address is still free.
 - **Deregistered, a new hotkey binds the same address.** A hotkey that left the subnet releases its address; the
-  new hotkey starts with no credit tail, no qualification and no smoothed skill (`g = 0`). The unpaid credit tail of
-  the old hotkey is lost to the trader: with 70/30 smoothing, leaving right after a trading day forfeits about 70% of
-  that day's credit, 49% of the day before, and so on. The activity gates read the address's own record; the entry
+  new hotkey starts with no credit tail, no qualification and no smoothed skill (`g = 0`). Credit of a day not yet scored
+  when the old hotkey leaves is lost to the trader, and so is what is left of its credit from before 2026-11-30 (gone
+  by 2026-12-14); from 2026-11-30 a day's credit is paid when that day is scored. The activity gates read the address's own record; the entry
   test reads the days after the new binding (§7a). Penalties stay with the address.
 - **Unlinking.** The linked address ends its link with one signature, without the hotkey:
   `kokoah-unlink-1 netuid=<netuid> hotkey=<ss58> address=<0x lowercase> time=<unix ms>` (EIP-191), sent to the

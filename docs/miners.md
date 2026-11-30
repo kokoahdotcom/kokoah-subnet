@@ -159,10 +159,15 @@ account's gains and losses count by the dollars it makes.
 
 The day's miner emission is split into two rewards.
 
-**Volume reward: 80%.** Shared among eligible miners in proportion to the builder fees they paid, smoothed over
-recent days. A day's fees count 30% on the day, 21% the next day, 15% the day after, and so on, so every dollar of
-fees counts once in total and a single busy day keeps paying for about two weeks. Splitting one account into many
-earns nothing extra: the reward is proportional to fees.
+**Volume reward: 80%.** Shared among eligible miners in proportion to the builder fees they paid that day. From
+30 November 2026 a day's fees count in full on that day only: the trades of a UTC day are paid when that day is
+scored, soon after it ends, and nothing of them carries into later days. Splitting one account into many earns
+nothing extra: the reward is proportional to fees.
+
+Before 30 November a day's fees counted 30% on the day, 21% the next day, 15% the day after, and so on. What was
+still due of them is paid alongside the new days' fees, 30% less each day, from 30 November to 13 December, and is
+gone from 14 December. A day on which nobody trades (and no earlier credit is left) pays by the fees of the last day
+that had trading.
 
 **Skill reward: 20%.** Shared among miners who prove a real trading record:
 
@@ -239,8 +244,8 @@ Only a link a binding on chain has named can be unlinked. From the next UTC day 
 address, its unpaid credit is lost (as when leaving), the address can be linked by another hotkey and the hotkey can
 link another address. This hotkey and this address can never be linked again. Penalties stay with the address.
 
-Leaving the subnet forfeits the part of your credit not yet paid out (with the 30% smoothing, most of the last few
-days' fees).
+Leaving the subnet forfeits the fees of any day not yet scored, and what is left of your credit from before
+30 November (gone by 14 December).
 
 ## 10. Trading with an agent
 
