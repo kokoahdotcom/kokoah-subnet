@@ -2,7 +2,7 @@
 
 ## Trading intelligence, proven in the market
 
-Whitepaper, version 3.5, November 2026. Mechanism specification v7.0.
+Whitepaper, version 3.6, November 2026. Mechanism specification v7.1.
 
 ### Summary
 
@@ -129,7 +129,7 @@ Everything it fetched and decided goes into its record and its daily artifact.
 ```mermaid
 flowchart TD
   E{Eligible today?<br/>qualified by three trades worth $1,000<br/>any balance} -->|no| Z[No reward today<br/>earlier credit fades]
-  E -->|yes| F[Builder fees paid today<br/>smoothed: 30% today, 70% the running figure]
+  E -->|yes| F[Builder fees paid today<br/>counted in full, today only]
   F --> VP[Volume reward: 80% of the pool<br/>in proportion to fees]
   E -->|yes| S{Proven record?<br/>statistical test on 30 to 90 days since joining,<br/>activity, skill above the luck floor}
   S -->|yes| W[Skill weight<br/>skill x participation x record length,<br/>+10% for a verified agent]
@@ -178,12 +178,15 @@ before 24 November 2026). The account's value is still measured every day from t
 through the whole day, for the skill reward, and a day's return is measured over at least $5,000.
 
 **Fee credit.** A miner's credit for the day is the builder fee paid on its fills, 0.045% of notional on every order,
-maker and taker alike. The credit is smoothed: 30% of today's fees count today, 21% tomorrow, 15% the day after, and
-so on. The weights sum to one, so every dollar of fees is counted exactly once.
+maker and taker alike. From 30 November 2026 a day's credit counts in full on that day only and nothing of it carries
+into later days. Before then the credit was smoothed (30% of a day's fees counted that day, 21% the next, 15% the day
+after, and so on); what was still due of it is paid alongside the new days' credit, 30% less each day, from 30
+November to 13 December, and is gone from 14 December. Every dollar of fees is counted once.
 
 **The volume reward.** Four fifths of the day's miner emission is shared among eligible miners in proportion to their
-smoothed fee credit: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
-among them). Because the share is linear in fees paid, splitting one account into many or merging many into one
+fee credit of the day: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
+among them). A day on which nobody trades (and no earlier credit is left) pays by the last day that had trading.
+Because the share is linear in fees paid, splitting one account into many or merging many into one
 changes nothing.
 
 **The skill reward.** One fifth is shared among miners with a proven record. Four things decide who takes part and
@@ -223,7 +226,7 @@ between accounts of one owner (one coldkey, or a master and its sub-accounts) is
 each day's end correlated below −0.8 on at least 10 days in the last 30. Mirrored positions above 25% of an account's
 are removed from its credit; above 50%, both accounts are reported and leave the skill reward for 30 days.
 
-**Parameters.** Builder fee 0.045% (credit is the fee each fill paid); smoothing 0.3 a day; pools 80% volume and 20% skill; entry test 95% over 30 to 90
+**Parameters.** Builder fee 0.045% (credit is the fee each fill paid); credit counted on its day (from 2026-11-30; the earlier smoothed credit fades over 14 days); pools 80% volume and 20% skill; entry test 95% over 30 to 90
 days since joining; record weight 0.8 at 30 days to 1 at 90; luck floor 0.25; participation full at $1M over 30 days;
 agent bonus 10% of the skill weight; gates 10 round trips, 7 days, $100; eligibility three qualifying trades worth $1,000, no minimum account value;
 returns over at least $5,000; mirror thresholds 25% and 50%; migration once per 60 days; emission
@@ -421,7 +424,9 @@ is no equity floor; before it, a miner also needed `Ē_i,d ≥ E_min` ($5,000, $
 
 ```
 Φ_i,d     = Σ_f b_f                                       fee credit of the day (eligible trades only)
-Φ̂_i,d     = 0.7 × Φ̂_i,d−1 + 0.3 × Φ_i,d                    smoothed credit
+Φ̂_i,d     = Φ_i,d + L_i,d                                  volume weight, from D = 2026-11-30
+L_i,d     = 0.7^(d−D+1) × Φ̂_i,D−1 for D ≤ d < D+14, else 0   the credit smoothed before D, fading out
+Φ̂_i,d     = 0.7 × Φ̂_i,d−1 + 0.3 × Φ_i,d     before D          smoothed credit
 S_d       = 0.20 × A_d   if any skill weight, else 0       skill pool
 V_d       = A_d − S_d                                     volume pool
 pay_i,d   = V_d × Φ̂_i,d / Σ_j Φ̂_j,d  +  S_d × w_i,d / Σ_j w_j,d
@@ -469,7 +474,7 @@ agent      = Google's signature on the token ∧ production Confidential Space m
 
 ### Appendix B. Worked example
 
-Three eligible miners on one day, with equal smoothed builder fees. Trader A has a 90-day record (record weight 1)
+Three eligible miners on one day, with equal builder fees. Trader A has a 90-day record (record weight 1)
 that passes the test, with a skill weight of 0.8; agent B runs in a verified sealed machine and has also passed with a
 90-day record: skill above the floor times participation gives 0.8, so 0.88 with the bonus; trader C has no proven
 record yet. The volume reward (2,361.6 alpha) splits three ways, 787.2 alpha each. The skill reward (590.4 alpha)
@@ -491,7 +496,7 @@ splits between A and B in the ratio 0.8 to 0.88: 281.1 and 309.3 alpha. A is pai
    the pool rate from the chain at blocks anchored to the day. A failed read delays the day's scoring until the file
    deadline (and for a few hours after a validator's first attempt at the day); after it, only what depended on the
    failed read goes uncounted.
-5. Compute eligibility and qualification, the smoothed credit, the skill score, the entry test, the skill weights with
+5. Compute eligibility and qualification, the volume weight, the skill score, the entry test, the skill weights with
    the agent bonus, and both rewards.
 6. Write everything to the record; publish the per-miner artifact; set weights every tempo until the next run.
 

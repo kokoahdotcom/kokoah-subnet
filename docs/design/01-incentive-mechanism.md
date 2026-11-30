@@ -30,7 +30,10 @@ Before a miner has qualified, everything is still recorded, but its trades earn 
 The whole miner emission is paid out every day, in two parts:
 
 1. **80% for activity.** Shared by the Kokoah fees each miner paid on perpetuals and, from 27 November 2026, on spot
-   sells, tokenized stocks among them (smoothed: 30% today, 70% the running figure). Twice the fees, twice the share. Splitting an account in two changes nothing.
+   sells, tokenized stocks among them. From 30 November 2026 a day's fees count in full on that day only; the
+   credit built before then (when 30% of a day's fees counted that day and the rest over the days after) fades out
+   over 14 days and is gone from 14 December. A day on which nobody trades pays by the last day that had trading.
+   Twice the fees, twice the share. Splitting an account in two changes nothing.
 2. **20% for proven skill.** Shared only among miners whose daily returns since joining pass a strict test (a 95%
    confidence that the edge is real), from 30 days of record up to the last 90. Inside it, the share grows with the
    skill score above a luck floor, with the miner's Kokoah perpetual volume over 30 days, up to $1 million, and with the

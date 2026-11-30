@@ -51,7 +51,7 @@ flowchart LR
 
 | | Share | Earned by |
 |---|---|---|
-| **Volume reward** | 80% | The builder fees each eligible trader paid, smoothed over recent days |
+| **Volume reward** | 80% | The builder fees each eligible trader paid that day |
 | **Skill reward** | 20% | A proven record: risk-adjusted returns since joining that pass a statistical test once 30 days are known, so luck rarely pays; a longer record, up to 90 days, weighs more |
 
 - **Eligibility.** An account takes part once it has made three qualifying trades; from 27 November 2026 there is

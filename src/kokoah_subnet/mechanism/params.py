@@ -27,7 +27,7 @@ class Params:
     no_smoothing_from: str = "2026-11-30"
     legacy_days: int = 14
     # the two pools: the whole miner emission is paid out, nothing is capped or burned
-    volume_share: float = 0.80  # shared by eligible smoothed builder fees
+    volume_share: float = 0.80  # shared by the eligible volume weights (the day's builder fees, spec 7.1)
     skill_share: float = 0.20  # shared by skill weight; empty: joins the volume pool
     # skill score (section 7)
     return_cap: float = 0.10
