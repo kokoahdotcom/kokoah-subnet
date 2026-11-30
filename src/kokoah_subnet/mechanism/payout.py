@@ -48,7 +48,7 @@ def allocate(
     params: Params,
     pool_alpha: float | None = None,
 ) -> Allocation:
-    """`volume_weights`: eligible volume weights (builder fees, `day.score_day`) by hotkey; `skill_weights`: skill weights by hotkey."""
+    """`volume_weights`: eligible volume weights by hotkey (`day.score_day`); `skill_weights`: skill weights."""
     pool = params.miner_pool_alpha if pool_alpha is None else pool_alpha
     has_volume = any(v > 0 for v in volume_weights.values())
     has_skill = any(v > 0 for v in skill_weights.values())
