@@ -4,8 +4,11 @@
 per-miner states. It never touches a network, so a replay of recorded days is the same code path as production.
 
 Per miner: the day's fills after the exclusions (§3); eligibility and qualification (§9a); the credited part of
-the day smoothed into `Φ̂` (§4); the skill score smoothed into `g` (§7). Then the two pools (§5): the volume pool
-shared by `Φ̂` among eligible miners, the skill pool shared by skill weight among miners that pass its entry rules.
+the day, which is the volume weight (§4: from `no_smoothing_from` on, the day's credit in full plus what is left of
+the credit smoothed before it; smoothed into `Φ̂` before it); the skill score smoothed into `g` (§7). Then the two
+pools (§5): the volume pool shared by the volume weight among eligible miners, the skill pool shared by skill weight
+among miners that pass its entry rules. From `no_smoothing_from` on, a day without any volume weight pays the volume
+pool by the last day that had trading.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from .skillpool import (
     skill_weight,
     volume_factor,
 )
-from .state import MinerState, advance
+from .state import MinerState, advance, legacy_credit
 
 
 @dataclass(frozen=True)
@@ -100,7 +103,10 @@ class MinerRecord:
     qual_notional: float
     qualified_at_ms: int | None
     identity_reset: str | None
+    # the volume weight the day was paid by: the smoothed credit before `no_smoothing_from`; from it on, today's
+    # credit plus `legacy_credit`, or on a day without any, the last trading day's weight (spec 7.1)
     phi_hat: float
+    legacy_credit: float  # the credit smoothed before `no_smoothing_from` still counting today
     fee_hat: float
     # skill
     confidence: float
@@ -147,6 +153,8 @@ class _Work:
     state: MinerState
     reset: str | None
     fees: DayFees
+    legacy: float  # the credit smoothed before `no_smoothing_from` still counting today (spec 7.1)
+    new_credit: float  # today's credited credit after the mirror factor
     credited: DayFees
     credited_perp: float
     qual: Qualification
@@ -187,6 +195,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
     bound_fills = {a: drop_bound_counterparties(f, bound) for a, f in bound_fills.items()}
     position_share = mirror_position_share(inputs.positions, params, inputs.owner_group_of)
 
+    flat = params.no_smoothing(day)  # the day's credit counts today only (spec 7.1)
     floor = params.min_equity_for(day)  # the scored day's own floor: none from `no_floor_from` on (spec 7.0)
     work: list[_Work] = []
     for m in inputs.miners:
@@ -227,7 +236,13 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
         )
         ad = m.active_days_window if m.active_days_window is not None else active_days(m.window_fills)
         gates = passes_gates(rt, ad, m.mean_equity_usd, params, params.gate_mean_equity_for(day))
-        phi_hat = (1 - params.smoothing) * state.phi_hat + params.smoothing * credited.credit * action.credit_factor
+        new_credit = credited.credit * action.credit_factor
+        legacy = legacy_credit(state, params, inputs.day_index) if flat else 0.0
+        # the volume weight: from `no_smoothing_from` on today's credit in full plus the fading earlier credit; before
+        # it, the smoothed credit
+        phi_hat = (
+            new_credit + legacy if flat else (1 - params.smoothing) * state.phi_hat + params.smoothing * new_credit
+        )
         fee_hat = (1 - params.smoothing) * state.fee_hat + params.smoothing * credited.total_fee
         # the skill pool
         psr = entry_psr(m.returns, params)
@@ -257,7 +272,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
         )
         work.append(
             _Work(
-                m, state, reset, fees, credited, credited_perp, qual, eligible, reason, mirrored,
+                m, state, reset, fees, legacy, new_credit, credited, credited_perp, qual, eligible, reason, mirrored,
                 action.credit_factor, action.zero_multiplier, zeroed, parts, g, skill, gates, rt, ad, phi_hat,
                 fee_hat, cp_share, pos_share, psr, entry, s, volume_window, v, weight, pool_reason,
             )
@@ -265,10 +280,20 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
 
     skill_weights = {w.m.hotkey: w.weight for w in work}
     volume_weights = {w.m.hotkey: w.phi_hat for w in work if w.eligible}
+    # from `no_smoothing_from` on: a day with trading sets every miner's last weight; a day without any volume weight
+    # (nobody traded and no earlier credit is left) pays by the last day that had trading
+    traded = flat and any(w.new_credit > 0 for w in work if w.eligible)
+    if flat and not any(v > 0 for v in volume_weights.values()):
+        for w in work:
+            w.phi_hat = w.state.last_weight if w.eligible else 0.0
+        volume_weights = {w.m.hotkey: w.phi_hat for w in work if w.eligible}
     allocation = allocate(volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha)
 
     records: list[MinerRecord] = []
     states: dict[str, MinerState] = dict(inputs.states)
+    if traded:  # the last weight is the day's weights only: a hotkey not scored today has none
+        scored = {w.m.hotkey for w in work}
+        states = {hk: s if hk in scored else replace(s, last_weight=0.0) for hk, s in states.items()}
     for w in work:
         vp = allocation.volume_pays.get(w.m.hotkey, 0.0)
         sp = allocation.skill_pays.get(w.m.hotkey, 0.0)
@@ -292,6 +317,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
                 qualified_at_ms=q.qualified_at_ms,
                 identity_reset=w.reset,
                 phi_hat=w.phi_hat,
+                legacy_credit=w.legacy,
                 fee_hat=w.fee_hat,
                 confidence=w.parts.confidence,
                 quality=w.parts.quality,
@@ -335,6 +361,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
             qual_notional=q.notional,
             address=w.m.address,
             registered_block=w.m.registered_block or w.state.registered_block,
+            last_weight=(w.phi_hat if w.eligible else 0.0) if traded else w.state.last_weight,
         )
 
     return DayResult(inputs.day_index, allocation, records, states)

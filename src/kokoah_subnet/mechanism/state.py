@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date
 
 from .credit import DayFees, ema
 from .params import Params
@@ -15,7 +16,9 @@ class MinerState:
     """Everything carried from day to day for one hotkey. Credit and qualification belong to one identity and are
     dropped when it changes (`eligibility.fresh_identity`); pay history, skill and penalties are kept."""
 
-    phi_hat: float = 0.0  # smoothed fee credit, USD
+    # smoothed fee credit, USD; from `no_smoothing_from` on, what is left of the credit smoothed before it (it fades
+    # out over `legacy_days` days: `legacy_credit`)
+    phi_hat: float = 0.0
     fee_hat: float = 0.0  # smoothed total fees on the builder leg, USD
     g: float = 0.0  # smoothed skill
     paid: tuple[float, ...] = ()  # alpha paid per scored day, newest last (`paid_days` is authoritative)
@@ -28,6 +31,9 @@ class MinerState:
     qual_notional: float = 0.0
     address: str | None = None  # the bound address the credit was earned with
     registered_block: int | None = None  # the hotkey's registration the credit was earned under
+    # from `no_smoothing_from` on: the volume weight of the last day that had trading (0 for a miner without one that
+    # day); a day without any volume weight pays by it
+    last_weight: float = 0.0
 
     def paid_window(self, day_index: int | None = None, days: int = 60) -> float:
         """Alpha paid in the last `days` calendar days before `day_index` (all stored days when no index is given)."""
@@ -41,6 +47,18 @@ class MinerState:
         return self.zero_until_day is not None and day_index < self.zero_until_day
 
 
+def legacy_credit(state: MinerState, params: Params, day_index: int) -> float:
+    """The credit smoothed before `no_smoothing_from` that still counts on `day_index` (a day from it on): the
+    state's `phi_hat` less `smoothing` for each day since the state was last advanced, so on the k-th day from
+    `no_smoothing_from` it is (1 - smoothing)^k of the smoothed credit the day before it; none after `legacy_days`
+    days (spec 7.1)."""
+    first = (date.fromisoformat(params.no_smoothing_from) - date.fromisoformat(params.day_zero)).days
+    if day_index >= first + params.legacy_days or state.phi_hat <= 0:
+        return 0.0
+    steps = day_index - state.last_day if state.last_day is not None and state.last_day < day_index else 1
+    return state.phi_hat * (1 - params.smoothing) ** steps
+
+
 def advance(
     state: MinerState,
     fees: DayFees,
@@ -52,7 +70,8 @@ def advance(
     day_index: int | None = None,
 ) -> MinerState:
     """Roll the state one day forward: smooth credit, total fees and skill, append today's pay, apply a mirror
-    report (`zero_from_day` is today's index when the address is reported)."""
+    report (`zero_from_day` is today's index when the address is reported). From `no_smoothing_from` on the credit is
+    no longer smoothed: `phi_hat` keeps only what is left of the credit smoothed before it (`legacy_credit`)."""
     paid = (*state.paid, paid_alpha)[-PAY_HISTORY_DAYS:]
     zero_until = state.zero_until_day
     if zero_from_day is not None:
@@ -62,9 +81,13 @@ def advance(
         paid_days = tuple(
             (d, a) for d, a in (*paid_days, (day_index, paid_alpha)) if day_index - PAY_HISTORY_DAYS < d <= day_index
         )
+    if day_index is not None and params.no_smoothing(params.day_of(day_index)):
+        phi_hat = legacy_credit(state, params, day_index)
+    else:
+        phi_hat = ema(state.phi_hat, fees.credit * credit_factor, params)
     return replace(
         state,
-        phi_hat=ema(state.phi_hat, fees.credit * credit_factor, params),
+        phi_hat=phi_hat,
         fee_hat=ema(state.fee_hat, fees.total_fee, params),
         g=ema(state.g, g_raw, params),
         paid=paid,

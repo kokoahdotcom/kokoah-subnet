@@ -453,6 +453,7 @@ def test_penalties_from_before_step_12_become_one_row_per_report(tmp_path: Path)
         "13: miner_days.joined_day",
         "14: earned_days: what the chain paid per hotkey and UTC day, from the recorded epochs",
         "15: equity.offmarket_moves",
+        "16: miner_days.legacy_credit",
     ]
     s.put_penalty("0xaa", 35, "2026-10-21", "hk", "mirrored 60%")
     assert s.penalties(5, before_day="2026-10-21") == {"0xaa": 30} and s.penalties(5) == {"0xaa": 35}
@@ -473,6 +474,7 @@ def test_step_13_adds_the_join_day_to_an_existing_record(tmp_path: Path) -> None
         "13: miner_days.joined_day",
         "14: earned_days: what the chain paid per hotkey and UTC day, from the recorded epochs",
         "15: equity.offmarket_moves",
+        "16: miner_days.legacy_credit",
     ]
     s.put_miner_days("2026-10-21", [{"hotkey": "hk", "address": "0xa", "joined_day": "2026-09-30"}])
     assert s.miner_days("hk")[0]["joined_day"] == "2026-09-30"

@@ -154,7 +154,8 @@ miner_days = Table(
     Column("taker_notional", Float),
     Column("fills", Integer),
     Column("closed_pnl", Float),
-    Column("phi_hat", Float),
+    Column("phi_hat", Float),  # the volume weight the day was paid by (spec 7.1)
+    Column("legacy_credit", Float),  # from 2026-11-30: the earlier smoothed credit still counting that day
     Column("fee_hat", Float),
     Column("confidence", Float),
     Column("quality", Float),
