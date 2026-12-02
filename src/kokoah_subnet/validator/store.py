@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, create_engine, delete, func, insert, select, text
+from sqlalchemy import case, create_engine, delete, func, insert, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 
 from kokoah_subnet.binding import AcceptedBinding, Unlink
@@ -1205,6 +1205,17 @@ class Store:
                     )
                 )
             n = c.execute(delete(S.explorer_txs).where(S.explorer_txs.c.time_ms < before)).rowcount or 0
+            # the recorder's daily counts (`rec_count:<address>:<day>`, `rec_capped:…`) of the days forgotten
+            counts = c.execute(
+                select(S.meta.c.key).where(or_(S.meta.c.key.like("rec_count:%"), S.meta.c.key.like("rec_capped:%")))
+            ).all()
+            stale = [
+                k
+                for (k,) in counts
+                if k.rsplit(":", 1)[-1].isdigit() and int(k.rsplit(":", 1)[-1]) * 86_400_000 < before - 86_400_000
+            ]
+            for i in range(0, len(stale), 500):
+                c.execute(delete(S.meta).where(S.meta.c.key.in_(stale[i : i + 500])))
         return int(n)
 
     def fill_keys(self, day: str) -> dict[tuple[str, str, int, float, float, str], int]:

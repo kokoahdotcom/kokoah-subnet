@@ -439,9 +439,15 @@ async def test_old_recordings_are_forgotten_and_their_unproven_ids_stay_tainted(
     store.put_explorer_txs(ME, kept)
     store.put_recording_gap(ME, old - 10, old - 5)
     store.inspect_recording_gaps(ME, old - 1, [C3])
+    old_day, day = old // 86_400_000, T0 // 86_400_000
+    for key in (f"rec_count:{ME}:{old_day}", f"rec_capped:{ME}:{old_day}", f"rec_count:{ME}:{day}"):
+        store.set_meta(key, "1")
     hl = _explorer({}, [])
     await record_step(store, hl, None, T0 / 1000, builder=BUILDER)
     assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x03"]
+    # the daily counts of the days forgotten go with them
+    assert store.get_meta(f"rec_count:{ME}:{old_day}") is None and store.get_meta(f"rec_capped:{ME}:{old_day}") is None
+    assert store.get_meta(f"rec_count:{ME}:{day}") == "1"
     before = T0 - 45 * 86_400_000
     assert store.recording_gaps(ME) == [Gap(0, before, 0, frozenset({C2, C3}))]  # C1 was a Kokoah placement
     index = OrderIndex(store.explorer_txs(ME) + [_order(T0 + 5, "0x04", C2)], BUILDER, ME, store.recording_gaps(ME))
