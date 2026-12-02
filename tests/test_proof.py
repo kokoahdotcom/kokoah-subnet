@@ -25,8 +25,8 @@ from kokoah_subnet.mechanism.proof import (
 from kokoah_subnet.validator.hyperliquid import HyperliquidInfo
 from kokoah_subnet.validator.proof import Lookups, prove_history_fills
 from kokoah_subnet.validator.recorder import (
-    EXPLORER_LAG_MS,
     FULL,
+    INSPECT_MARGIN_MS,
     MAX_INTERVAL_S,
     MIN_INTERVAL_S,
     read_address,
@@ -187,24 +187,82 @@ def test_an_order_placed_in_a_gap_with_a_reused_id_is_not_counted() -> None:
     """The attack: a Kokoah order with C1 is placed and canceled; in a gap another builder's order takes C1 and rests
     for weeks. The read of open orders after the gap lists it, so its fill is refused however late it comes."""
     txs = [_order(T0, "0x01", C1)]
-    gap = Gap(
-        T0 + 1000, T0 + 2000, T0 + 3000, open_order_cloids([{"oid": 9, "timestamp": T0 + 1500, "cloid": C1}], T0 + 2000)
-    )
+    gap = Gap(T0 + 1000, T0 + 2000, T0 + 3000, open_order_cloids([{"oid": 9, "timestamp": T0 + 1500, "cloid": C1}]))
     index = OrderIndex(txs, BUILDER, ME, [gap])
     late = T0 + 40 * 86_400_000
     assert _r(index, _fill(late, C1)) is False
     assert _r(index, _fill(late, C1, oid=9), {9: _info(9, T0 + 1500, C1)}) is False
+    assert _r(index, _fill(T0 + 500, C1)) is True  # a fill before the gap is not touched by it
+
+
+def test_a_triggered_order_is_tainted_whatever_its_time() -> None:
+    """A stop placed unseen in a gap carries its trigger's time once triggered; its id is tainted all the same, and a
+    triggered order without an id is never matched to whatever order was placed at its trigger's millisecond."""
+    child = {
+        "oid": 9,
+        "timestamp": T0 + 90_000,
+        "cloid": C1,
+        "orderType": "Stop Limit",
+        "triggerCondition": "Triggered",
+    }
+    gap = Gap(T0 + 1000, T0 + 2000, T0 + 100_000, open_order_cloids([child]))
+    index = OrderIndex([_order(T0, "0x01", C1), _order(T0 + 90_000, "0x02")], BUILDER, ME, [gap])
+    assert _r(index, _fill(T0 + 200_000, C1)) is False
+    stop = OrderInfo(8, "BTC", True, 100.0, 1.0, T0 + 90_000, None, trigger=True)
+    assert _r(index, _fill(T0 + 200_000, oid=8), {8: stop}, COINS) is False
+    assert _r(index, _fill(T0 + 200_000, oid=8), {8: _info(8, T0 + 90_000)}, COINS) is True  # a plain limit order
+
+
+def test_a_stop_edited_on_the_chart_is_traced_through_the_exchanges_answers() -> None:
+    """The shapes the exchange gives (captured, addresses replaced): a stop-loss placed with Kokoah's builder, moved on
+    the chart (a modify naming it by order id, giving it a new client order id), then triggered: the fill's order is
+    the triggered child, whose time is the trigger's."""
+    placed = _order(T0, "0x01", C1, r=True)
+    placed["action"]["orders"][0]["t"] = {"trigger": {"isMarket": True, "triggerPx": "59000", "tpsl": "sl"}}
+    moved: dict[str, Any] = {
+        "oid": 615684760497,
+        "order": {"a": 0, "b": True, "p": "62538", "s": "0", "r": True, "c": C2},
+    }
+    moved["order"]["t"] = {"trigger": {"isMarket": True, "triggerPx": "59560", "tpsl": "sl"}}
+    modify = {"hash": "0x02", "time": T0 + 165_000, "user": ME, "error": None, "action": {"type": "modify", **moved}}
+    child = {
+        "status": "order",
+        "order": {
+            "status": "filled",
+            "order": {
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "65516.0",
+                "origSz": "4.77098",
+                "oid": 615686764273,
+                "timestamp": T0 + 330_000,
+                "cloid": C2,
+                "orderType": "Stop Market",
+                "isTrigger": False,
+                "triggerCondition": "Triggered",
+                "isPositionTpsl": True,
+                "reduceOnly": True,
+            },
+        },
+    }
+    info = parse_order_status(615686764273, child)
+    assert info is not None and info.trigger and info.cloid == C2
+    original = OrderInfo(615684760497, "BTC", True, 62000.0, 0.0, T0, C1, trigger=True)
+    index = OrderIndex([placed, modify], BUILDER, ME)
+    fill = _fill(T0 + 330_000, C2, h="0x" + "5e" * 32, crossed=True, oid=615686764273)  # the trigger's own hash
+    assert _r(index, fill) == frozenset({615684760497})
+    assert _r(index, fill, {615684760497: original}) is True
 
 
 def test_open_order_client_ids_include_the_attached_take_profits_and_stops() -> None:
     orders = [
         {"oid": 1, "timestamp": T0, "cloid": C1, "children": [{"oid": 2, "timestamp": T0, "cloid": C2}]},
-        {"oid": 3, "timestamp": T0 + 10, "cloid": C3},  # placed after the gap's end
+        {"order": {"oid": 3, "timestamp": T0 + 10, "cloid": C3}},
         {"oid": 4, "timestamp": T0},  # no id
         "junk",
     ]
-    assert open_order_cloids(orders, T0 + 5) == {C1, C2}
-    assert open_order_cloids({"not": "a list"}, T0) == frozenset()
+    assert open_order_cloids(orders) == {C1, C2, C3}  # every open order's, whatever its time
+    assert open_order_cloids({"not": "a list"}) == frozenset()
 
 
 def test_order_status_answers() -> None:
@@ -238,27 +296,30 @@ def _txs(start: int, n: int, kind: str = "order") -> list[dict[str, Any]]:
 
 def test_a_read_keeps_the_order_transactions_and_finds_a_gap(tmp_path: Path) -> None:
     store = Store(tmp_path / "v.sqlite")
-    now = T0 / 1000
     first = _txs(T0, FULL - 1) + _txs(T0 - 5000, 1, kind="usdSend")
-    assert save_read(store, ME, first, now) == FULL
+    assert save_read(store, ME, first) == FULL
     assert len(store.explorer_txs(ME)) == FULL - 1  # the transfer is not kept
     assert store.recording_gaps(ME) == [Gap(0, T0 - 5000, None)]  # a full first read: what came before is unseen
     # the next read overlaps the last: no gap, only the new ones count
-    assert save_read(store, ME, _txs(T0 + 200_000, FULL), now + 400) == 201
+    assert save_read(store, ME, _txs(T0 + 200_000, FULL)) == 201
     assert len(store.recording_gaps(ME)) == 1
-    # a full read that starts after the newest one read before: a gap, from the last read (less the explorer's lag)
+    # a full read that starts after the newest one read before: a gap from that newest one (the explorer may lag)
     newest = int(store.get_meta(f"rec_newest:{ME}") or 0)
-    store.set_meta(f"rec_read_at:{ME}", repr((newest + 300_000) / 1000))
-    assert save_read(store, ME, _txs(newest + 600_000, FULL), now + 900) == FULL
-    assert store.recording_gaps(ME)[-1] == Gap(newest + 300_000 - EXPLORER_LAG_MS, newest + 600_000, None)
+    assert save_read(store, ME, _txs(newest + 600_000, FULL)) == FULL
+    assert store.recording_gaps(ME)[-1] == Gap(newest, newest + 600_000, None)
     assert store.execute_sql("select stage from errors") == [{"stage": "recorder"}]
-    assert save_read(store, ME, _txs(newest + 600_000, FULL), now + 960) == 0  # the same read again: nothing new
+    assert save_read(store, ME, _txs(newest + 600_000, FULL)) == 0  # the same read again: nothing new
     assert len(store.recording_gaps(ME)) == 2
+    # entries without a time are left out (none is kept as time 0), but a list that long is still full
+    timeless = [{"hash": "0xno", "action": {"type": "order"}}] * 400
+    assert save_read(store, ME, _txs(newest + 900_000, 5) + timeless) == 5
+    assert store.recording_gaps(ME)[-1] == Gap(newest + 899_000, newest + 900_000, None)
+    assert "0xno" not in {r["hash"] for r in store.explorer_txs(ME)}
 
 
 def test_a_short_first_read_holds_the_address_from_its_start(tmp_path: Path) -> None:
     store = Store(tmp_path / "v.sqlite")
-    save_read(store, ME, _txs(T0, 12), T0 / 1000)
+    save_read(store, ME, _txs(T0, 12))
     assert store.recording_gaps(ME) == []
 
 
@@ -309,10 +370,22 @@ async def test_a_gap_is_followed_by_a_read_of_the_open_orders(tmp_path: Path) ->
     assert float(store.get_meta(f"rec_next_at:{ME}") or 0) == now + MIN_INTERVAL_S
     up["open orders"] = True
     await read_address(hl, store, ME, now + 60)
-    assert store.recording_gaps(ME) == [Gap(0, T0, int((now + 60) * 1000), frozenset({C1}))]
+    assert store.recording_gaps(ME) == [Gap(0, T0, int((now + 60) * 1000) + INSPECT_MARGIN_MS, frozenset({C1}))]
     asked.clear()
     await read_address(hl, store, ME, now + 120)
     assert [b["type"] for b in asked] == ["userDetails"]  # inspected once
+    await hl.close()
+
+
+async def test_the_read_of_open_orders_counts_from_when_its_answer_came(tmp_path: Path) -> None:
+    """The running validator passes no time: the inspection is stamped with the clock when the answer came, never
+    with the time its pass began."""
+    store = Store(tmp_path / "v.sqlite")
+    hl = _explorer({"userDetails": {"txs": _txs(T0, FULL)}, "frontendOpenOrders": []}, [])
+    before = time.time()
+    await read_address(hl, store, ME)
+    inspected = store.recording_gaps(ME)[0].inspected
+    assert inspected is not None and inspected >= before * 1000 + INSPECT_MARGIN_MS
     await hl.close()
 
 
@@ -344,16 +417,42 @@ async def test_a_pass_reads_the_due_addresses_and_retries_a_failed_one_soon(tmp_
     asked.clear()
     report = await record_step(store, hl, bindings, now + 60)
     assert report["read"] == 0 and report["failed"] == 1 and {b["user"] for b in asked} == {broken}
+    assert len(asked) == 1  # one attempt a pass
     assert chain_reads == [1]
+    # an address that keeps failing waits longer each time
+    assert float(store.get_meta(f"rec_next_at:{broken}") or 0) == now + 60 + 2 * MIN_INTERVAL_S
     await hl.close()
 
 
-async def test_old_recordings_are_forgotten_once_a_day(tmp_path: Path) -> None:
+async def test_old_recordings_are_forgotten_and_their_unproven_ids_stay_tainted(tmp_path: Path) -> None:
+    """Forgetting is a gap from the start: the ids that orders other than Kokoah's placements gave stay tainted (and
+    those of the gaps it absorbs), so an old order that rests on cannot borrow a later Kokoah order's id."""
     store = Store(tmp_path / "v.sqlite")
-    store.put_explorer_txs(ME, [_order(T0 - 50 * 86_400_000, "0x01", C1), _order(T0, "0x02", C2)])
+    old = T0 - 50 * 86_400_000
+    kept = [_order(old, "0x01", C1), _order(old + 1, "0x02", C2, builder=OTHER), _order(T0, "0x03")]
+    store.put_explorer_txs(ME, kept)
+    store.put_recording_gap(ME, old - 10, old - 5)
+    store.inspect_recording_gaps(ME, old - 1, [C3])
     hl = _explorer({}, [])
-    await record_step(store, hl, None, T0 / 1000)
-    assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x02"]
+    await record_step(store, hl, None, T0 / 1000, builder=BUILDER)
+    assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x03"]
+    before = T0 - 45 * 86_400_000
+    assert store.recording_gaps(ME) == [Gap(0, before, 0, frozenset({C2, C3}))]  # C1 was a Kokoah placement
+    index = OrderIndex(store.explorer_txs(ME) + [_order(T0 + 5, "0x04", C2)], BUILDER, ME, store.recording_gaps(ME))
+    assert _r(index, _fill(T0 + 10, C2)) is False
+    await hl.close()
+
+
+async def test_the_asset_indexes_name_their_coins() -> None:
+    answers = {
+        "meta": {"universe": [{"name": "BTC"}, {"name": "ETH"}]},
+        "spotMeta": {"universe": [{"name": "PURR/USDC", "index": 0}, {"name": "@107", "index": 107}]},
+        "perpDexs": [None, {"name": "xyz"}],
+        "meta:xyz": {"universe": [{"name": "xyz:XYZ100"}]},
+    }
+    hl = _explorer(answers, [])
+    coins = await hl.asset_coins()
+    assert coins == {0: "BTC", 1: "ETH", 10_000: "PURR/USDC", 10_107: "@107", 110_000: "xyz:XYZ100"}
     await hl.close()
 
 
@@ -441,6 +540,21 @@ def test_recorded_transactions_round_trip_once_each(tmp_path: Path) -> None:
     store.put_recording_gap(ME, 5, 9)
     assert store.recording_gaps(ME) == [Gap(5, 9, None)]
     assert store.uninspected_gaps(ME) == 1
-    assert store.inspect_recording_gaps(ME, 20, lambda until: [C1] if until == 9 else []) == 1
+    assert store.inspect_recording_gaps(ME, 20, [C1]) == 1
     assert store.recording_gaps(ME) == [Gap(5, 9, 20, frozenset({C1}))]
     assert store.uninspected_gaps(ME) == 0
+
+
+async def test_past_the_deadline_a_failed_read_costs_only_what_needed_it(tmp_path: Path) -> None:
+    store = Store(tmp_path / "v.sqlite")
+    hl = _explorer({"userDetails": {"txs": [_order(T0, "0x01", C1)]}}, [])  # orderStatus and txDetails are down
+    fills = [_fill(T0 + 10, C1), _fill(T0 + 20, oid=9), _fill(T0 + 30, h="0x0c", crossed=True)]
+    with pytest.raises(Exception):  # noqa: B017 - before the deadline the day is tried again
+        await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), T0 / 1000)
+    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), T0 / 1000, strict=False)
+    assert kept == [fills[0]] and refused == fills[1:]
+    assert notes == [
+        "2 reads failed past the deadline: what needed them is not proven",
+        "2 history fills not proven as Kokoah orders",
+    ]
+    await hl.close()

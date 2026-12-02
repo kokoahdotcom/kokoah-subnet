@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +20,7 @@ from sqlalchemy.engine import Connection, Engine
 from kokoah_subnet.binding import AcceptedBinding, Unlink
 from kokoah_subnet.mechanism import DEFAULT, MinerState
 from kokoah_subnet.mechanism.eligibility import DayReturn, day_twr
-from kokoah_subnet.mechanism.proof import Gap
+from kokoah_subnet.mechanism.proof import Gap, unproven_cloids
 from kokoah_subnet.mechanism.skill import daily_return
 
 from . import schema as S
@@ -1116,25 +1116,18 @@ class Store:
             for a, z, i, ids in rows
         ]
 
-    def inspect_recording_gaps(
-        self, address: str, inspected_ms: int, cloids_until: Callable[[int], Iterable[str]]
-    ) -> int:
-        """Mark the address's gaps whose open orders were not read yet as read at `inspected_ms`, each with the client
-        order ids of the open orders placed by its end (`cloids_until`); returns how many."""
+    def inspect_recording_gaps(self, address: str, inspected_ms: int, cloids: Iterable[str]) -> int:
+        """Mark the address's gaps whose open orders were not read yet as read at `inspected_ms`, with the client order
+        ids of those open orders; returns how many."""
         a = address.lower()
+        ids = sorted(set(cloids))
         with self._engine.begin() as c:
-            rows = c.execute(
-                select(S.recording_gaps.c.id, S.recording_gaps.c.to_ms).where(
-                    S.recording_gaps.c.address == a, S.recording_gaps.c.inspected_ms.is_(None)
-                )
-            ).all()
-            for gid, to_ms in rows:
-                c.execute(
-                    S.recording_gaps.update()
-                    .where(S.recording_gaps.c.id == gid)
-                    .values(inspected_ms=int(inspected_ms), cloids=sorted(cloids_until(int(to_ms))))
-                )
-        return len(rows)
+            n = c.execute(
+                S.recording_gaps.update()
+                .where(S.recording_gaps.c.address == a, S.recording_gaps.c.inspected_ms.is_(None))
+                .values(inspected_ms=int(inspected_ms), cloids=ids)
+            ).rowcount
+        return int(n or 0)
 
     def uninspected_gaps(self, address: str) -> int:
         with self._engine.connect() as c:
@@ -1146,10 +1139,41 @@ class Store:
                 ).scalar_one()
             )
 
-    def prune_recording(self, before_ms: int) -> int:
-        """Forget recorded transactions older than `before_ms` (the gaps are kept); returns how many."""
+    def prune_recording(self, before_ms: int, builder: str | None = None) -> int:
+        """Forget recorded transactions older than `before_ms`; returns how many. Forgetting is a gap from the start:
+        per address, one gap (0, `before_ms`) keeps the client order ids that orders other than `builder`'s
+        placements gave (`unproven_cloids`), with those of the gaps it absorbs (inspected, and over, before it)."""
+        before = int(before_ms)
         with self._engine.begin() as c:
-            n = c.execute(delete(S.explorer_txs).where(S.explorer_txs.c.time_ms < int(before_ms))).rowcount or 0
+            old = c.execute(
+                select(
+                    S.explorer_txs.c.address, S.explorer_txs.c.hash, S.explorer_txs.c.time_ms, S.explorer_txs.c.signer,
+                    S.explorer_txs.c.action, S.explorer_txs.c.error,
+                ).where(S.explorer_txs.c.time_ms < before)
+            ).all()  # fmt: skip
+            gone = c.execute(
+                select(S.recording_gaps.c.id, S.recording_gaps.c.address, S.recording_gaps.c.cloids).where(
+                    S.recording_gaps.c.to_ms <= before,
+                    S.recording_gaps.c.inspected_ms.is_not(None),
+                    S.recording_gaps.c.inspected_ms <= before,
+                )
+            ).all()
+            by_address: dict[str, list[dict[str, Any]]] = {}
+            for a, h, t, u, act, e in old:
+                tx = {"hash": h, "time": int(t), "user": u, "action": act or {}, "error": e}
+                by_address.setdefault(str(a), []).append(tx)
+            taint: dict[str, set[str]] = {a: unproven_cloids(txs, builder, a) for a, txs in by_address.items()}
+            for _gid, a, ids in gone:
+                taint.setdefault(str(a), set()).update(str(x) for x in (ids or []))
+            if gone:
+                c.execute(delete(S.recording_gaps).where(S.recording_gaps.c.id.in_([g for g, _, _ in gone])))
+            for a, ids in taint.items():
+                c.execute(
+                    insert(S.recording_gaps).values(
+                        address=a, from_ms=0, to_ms=before, inspected_ms=0, cloids=sorted(ids), found_at=_now()
+                    )
+                )
+            n = c.execute(delete(S.explorer_txs).where(S.explorer_txs.c.time_ms < before)).rowcount or 0
         return int(n)
 
     def fill_keys(self, day: str) -> dict[tuple[str, str, int, float, float, str], int]:

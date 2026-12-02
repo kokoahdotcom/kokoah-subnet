@@ -4,13 +4,15 @@ validator's loop, never in its way.
 
 The explorer lists an address's latest `FULL` transactions only. Each address is read again before it can have made
 `TARGET_NEW` new ones at the pace of its last reads (every `MIN_INTERVAL_S` at most, `MAX_INTERVAL_S` at least), so
-the reads overlap. A full list whose oldest transaction is newer than everything read before is a gap, and so is the
-time before an address's first full read: recorded, and the address's open orders are read at once, so that the
-client order ids of the orders placed by then prove nothing on their own (mechanism/proof.py).
+the reads overlap. A full list whose oldest transaction is newer than the newest one read before is a gap (from that
+newest one: the explorer may lag), and so is the time before an address's first full read, and the time whose
+transactions were forgotten: recorded, and the address's open orders are read at once, so that their client order
+ids prove nothing on their own from the gap on (mechanism/proof.py).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -30,63 +32,60 @@ MIN_INTERVAL_S = 60
 MAX_INTERVAL_S = 300
 READS_PER_PASS = 64  # per pass (a minute): the rest wait for the next pass, most overdue first
 BINDINGS_EVERY_S = 600  # the chain's published bindings, read again this often (new miners are recorded from then)
-EXPLORER_LAG_MS = 120_000  # a read may miss the transactions of its last two minutes (the explorer's own lag)
-KEEP_DAYS = 45  # recorded transactions older than this are forgotten (a proof reads the last 30 days)
+BINDINGS_TIMEOUT_S = 60
+INSPECT_MARGIN_MS = 60_000  # a read of open orders counts from this long after its answer (clocks differ)
+KEEP_DAYS = 45  # recorded transactions older than this are forgotten (their unproven client order ids stay tainted)
 PRUNE_EVERY_S = 86_400
 
 Published = Callable[[], Awaitable[Sequence[Any]]]  # the chain's published bindings (`read_bindings`)
 
 
-def save_read(store: Store, address: str, txs: Sequence[Mapping[str, Any]], now: float) -> int:
+def save_read(store: Store, address: str, txs: Sequence[Mapping[str, Any]]) -> int:
     """Keep one read of an address's transactions: its order transactions not recorded yet, and a gap when the read
     is full and starts after everything read before (or is the address's first). Returns how many were new."""
     a = address.lower()
-    times = []
-    for t in txs:
-        try:
-            times.append(int(t.get("time", 0)))
-        except (TypeError, ValueError, AttributeError):
-            continue
-    store.put_explorer_txs(a, [t for t in txs if isinstance(t, Mapping) and _kind(t) in KINDS])
+    times = [t for t in (_time(x) for x in txs) if t > 0]
+    store.put_explorer_txs(a, [t for t in txs if isinstance(t, Mapping) and _kind(t) in KINDS and _time(t) > 0])
     before = store.get_meta(f"rec_newest:{a}")
-    read_at = store.get_meta(f"rec_read_at:{a}")
-    full = len(times) >= FULL
+    full = len(txs) >= FULL and bool(times)
     if full and before is None:
         store.put_recording_gap(a, 0, min(times))  # what came before the first read was never seen
     elif full and before is not None and min(times) > int(before):
-        # nothing was missed up to the last read (less its lag): the gap starts there, or at the newest one seen
-        start = max(int(before), int(float(read_at) * 1000) - EXPLORER_LAG_MS if read_at is not None else 0)
-        store.put_recording_gap(a, start, min(times))
-        store.put_error(None, None, a, "recorder", f"gap: no transaction recorded between {start} and {min(times)}")
+        store.put_recording_gap(a, int(before), min(times))
+        store.put_error(None, None, a, "recorder", f"gap: no transaction recorded between {before} and {min(times)}")
     if times:
         store.set_meta(f"rec_newest:{a}", str(max(times + ([int(before)] if before is not None else []))))
-    if before is None:
-        store.set_meta(f"rec_start:{a}", str(int(now * 1000)))
     return sum(1 for t in times if before is None or t > int(before))
 
 
-async def inspect_gaps(hl: HyperliquidInfo, store: Store, address: str, now: float) -> int:
-    """Read the address's open orders once for its gaps not inspected yet; returns how many were inspected."""
+async def inspect_gaps(
+    hl: HyperliquidInfo, store: Store, address: str, now: float | None = None, attempts: int = 4
+) -> int:
+    """Read the address's open orders once for its gaps not inspected yet; returns how many were inspected. The read
+    counts from when its answer came (and a margin), never from when the pass began."""
     a = address.lower()
     if not store.uninspected_gaps(a):
         return 0
-    orders = await hl.post({"type": "frontendOpenOrders", "user": a})
+    orders = await hl.post({"type": "frontendOpenOrders", "user": a}, attempts=attempts)
     if not isinstance(orders, list):
         raise RuntimeError(f"no open orders list for {a}")
-    return store.inspect_recording_gaps(a, int(now * 1000), lambda until: open_order_cloids(orders, until))
+    stamp = (time.time() if now is None else now) * 1000 + INSPECT_MARGIN_MS
+    return store.inspect_recording_gaps(a, int(stamp), open_order_cloids(orders))
 
 
-async def read_address(hl: HyperliquidInfo, store: Store, address: str, now: float | None = None) -> int:
+async def read_address(
+    hl: HyperliquidInfo, store: Store, address: str, now: float | None = None, attempts: int = 4
+) -> int:
     """Read and keep an address's latest transactions now (and its open orders after a gap); returns how many
     transactions were new. A failed read of the transactions raises; a failed read of the open orders leaves the gap
-    to the next read."""
+    to the next read. `now` is for tests: the running validator reads the clock when each answer comes."""
     clock = now if now is not None else time.time()
     a = address.lower()
-    details = await hl.explorer({"type": "userDetails", "user": a})
+    details = await hl.explorer({"type": "userDetails", "user": a}, attempts=attempts)
     txs = details.get("txs") if isinstance(details, Mapping) else None
     if not isinstance(txs, list):
         raise RuntimeError(f"no transaction list for {a}")
-    new = save_read(store, a, txs, clock)
+    new = save_read(store, a, txs)
     last = store.get_meta(f"rec_read_at:{a}")
     elapsed = clock - float(last) if last is not None else 0.0
     rate = new / elapsed if last is not None and elapsed > 0 else 0.0
@@ -94,7 +93,7 @@ async def read_address(hl: HyperliquidInfo, store: Store, address: str, now: flo
     store.set_meta(f"rec_read_at:{a}", repr(clock))
     store.set_meta(f"rec_next_at:{a}", repr(clock + interval))
     try:
-        await inspect_gaps(hl, store, a, clock)
+        await inspect_gaps(hl, store, a, now, attempts)
     except Exception as exc:  # noqa: BLE001 - until its open orders are read, the gap keeps every proof strict
         store.set_meta(f"rec_next_at:{a}", repr(clock + MIN_INTERVAL_S))
         log.info("recorder: open orders of %s not read: %s", a, exc)
@@ -110,7 +109,7 @@ async def recorded_addresses(store: Store, published: Published | None, now: flo
     if published is not None and (cached is None or now - read_at >= BINDINGS_EVERY_S):
         store.set_meta("rec_published_at", repr(now))  # tried at that pace, whether or not it is read
         try:
-            found = await published()
+            found = await asyncio.wait_for(published(), BINDINGS_TIMEOUT_S)
             cached = json.dumps(sorted({p.binding.address.lower() for p in found if p.valid}))
             store.set_meta("rec_published", cached)
         except Exception as exc:  # noqa: BLE001 - the accepted bindings are still recorded
@@ -120,10 +119,14 @@ async def recorded_addresses(store: Store, published: Published | None, now: flo
 
 
 async def record_step(
-    store: Store, hl: HyperliquidInfo, published: Published | None, now: float | None = None
+    store: Store,
+    hl: HyperliquidInfo,
+    published: Published | None,
+    now: float | None = None,
+    builder: str | None = None,
 ) -> dict[str, Any]:
-    """One pass: read the addresses that are due (at most `READS_PER_PASS`, most overdue first), and forget what is
-    older than `KEEP_DAYS` once a day."""
+    """One pass: read the addresses that are due (at most `READS_PER_PASS`, most overdue first; one attempt each, an
+    address that keeps failing waiting longer each time), and forget what is older than `KEEP_DAYS` once a day."""
     clock = now if now is not None else time.time()
     addresses = await recorded_addresses(store, published, clock)
     next_at = {a: float(store.get_meta(f"rec_next_at:{a}", "0") or 0) for a in addresses}
@@ -131,16 +134,27 @@ async def record_step(
     read, new, failed = 0, 0, 0
     for _, a in due:
         try:
-            new += await read_address(hl, store, a, clock)
+            new += await read_address(hl, store, a, now, attempts=1)
             read += 1
-        except Exception as exc:  # noqa: BLE001 - tried again next pass; a gap shows if the list moved on meanwhile
+            store.set_meta(f"rec_fails:{a}", "0")
+        except Exception as exc:  # noqa: BLE001 - tried again later; a gap shows if the list moved on meanwhile
             failed += 1
-            store.set_meta(f"rec_next_at:{a}", repr(clock + MIN_INTERVAL_S))
+            fails = int(store.get_meta(f"rec_fails:{a}", "0") or 0) + 1
+            store.set_meta(f"rec_fails:{a}", str(fails))
+            wait = min(MAX_INTERVAL_S, MIN_INTERVAL_S * 2 ** min(fails - 1, 8))
+            store.set_meta(f"rec_next_at:{a}", repr(clock + wait))
             log.info("recorder: %s not read: %s", a, exc)
     if clock - float(store.get_meta("rec_pruned_at", "0") or 0) >= PRUNE_EVERY_S:
         store.set_meta("rec_pruned_at", repr(clock))
-        store.prune_recording(int((clock - KEEP_DAYS * 86_400) * 1000))
+        store.prune_recording(int((clock - KEEP_DAYS * 86_400) * 1000), builder)
     return {"addresses": len(addresses), "read": read, "new": new, "failed": failed}
+
+
+def _time(t: Any) -> int:
+    try:
+        return int(t.get("time", 0)) if isinstance(t, Mapping) else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _kind(t: Mapping[str, Any]) -> Any:

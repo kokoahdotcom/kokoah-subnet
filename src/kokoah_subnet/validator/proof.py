@@ -6,6 +6,8 @@ validator proves the same fills from the same recording."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -19,8 +21,9 @@ from .store import Store
 MAX_ORDER_LOOKUPS = 200  # orderStatus reads per address and day
 MAX_OWN_TX_LOOKUPS = 100  # taker transactions read one by one per address and day (each a cheap order can force)
 MAX_ROUNDS = 40  # evaluations per address and day (each round reads the orders the last one asked for)
-REACH_MS = 30 * 86_400_000  # the recorded transactions a proof reads: those of the 30 days before the scored day
 ZERO_HASH = "0x" + "0" * 64  # the hash of fills no transaction of the address made (the exchange's own)
+
+log = logging.getLogger("kokoah_subnet.validator")
 
 
 @dataclass
@@ -28,6 +31,28 @@ class Lookups:
     """What one scoring pass has read once for every address (the coin of each asset index)."""
 
     coin_of: dict[int, str] | None = None
+
+
+def _round(
+    index: OrderIndex,
+    candidates: Sequence[Fill],
+    open_: list[int],
+    orders: Mapping[int, OrderInfo | None],
+    coin_of: Mapping[int, str] | None,
+) -> tuple[set[int], list[int], set[int]]:
+    """One evaluation: (proven, still open, needed)."""
+    evaluation = index.evaluate(orders, coin_of)
+    proven: set[int] = set()
+    still: list[int] = []
+    needs: set[int] = set()
+    for i in open_:
+        r = evaluation.resolve(candidates[i])
+        if r is True:
+            proven.add(i)
+        elif r is not False:
+            needs |= r
+            still.append(i)
+    return proven, still, needs
 
 
 async def prove_history_fills(
@@ -38,45 +63,62 @@ async def prove_history_fills(
     fills: Sequence[Fill],
     lookups: Lookups,
     now: float | None = None,
-    day_start_ms: int | None = None,
+    strict: bool = True,
 ) -> tuple[list[Fill], list[Fill], list[str]]:
     """(kept, refused, notes): the fills that are not from the history alone are kept as they are; each history fill
-    is kept when proven, else refused. A failed read raises (the caller waits for it until the deadline)."""
+    is kept when proven, else refused. While `strict` (before the deadline) a failed read raises, and the caller tries
+    the day again; after it, only what needed the failed read goes unproven. The evaluations run off the event loop,
+    so a large recording never holds up the validator's weights."""
     a = address.lower()
-    await read_address(hl, store, a, now)
+    notes: list[str] = []
+    try:
+        await read_address(hl, store, a, now)
+    except Exception as exc:
+        if strict:
+            raise
+        notes.append(f"the latest transactions not read ({exc}): proven from the recording so far")
     candidates = [f for f in fills if f.source == "history"]
-    since = (day_start_ms if day_start_ms is not None else min((f.time_ms for f in candidates), default=0)) - REACH_MS
-    recorded = store.explorer_txs(a, since_ms=since)
-    index = OrderIndex(recorded, builder, a, store.recording_gaps(a))
+    recorded = store.explorer_txs(a)
+    index = await asyncio.to_thread(OrderIndex, recorded, builder, a, store.recording_gaps(a))
     proven: set[int] = set()
     orders: dict[int, OrderInfo | None] = {}
     asked = 0
     capped = 0
-    notes: list[str] = []
+    failed = 0
+    assets_failed = False
     open_ = list(range(len(candidates)))
     for _ in range(MAX_ROUNDS):
-        evaluation = index.evaluate(orders, lookups.coin_of)
-        needs: set[int] = set()
-        still: list[int] = []
-        for i in open_:
-            r = evaluation.resolve(candidates[i])
-            if r is True:
-                proven.add(i)
-            elif r is not False:
-                needs |= r
-                still.append(i)
-        open_ = still
-        if not needs:
+        done, open_, needs = await asyncio.to_thread(_round, index, candidates, open_, orders, lookups.coin_of)
+        proven |= done
+        loaded = False
+        if ASSETS in needs and lookups.coin_of is None and not assets_failed:
+            try:
+                lookups.coin_of = await hl.asset_coins()
+                loaded = True
+            except Exception:
+                if strict:
+                    raise
+                assets_failed = True
+                failed += 1
+        elif ASSETS in needs and lookups.coin_of is not None:
+            loaded = True  # read by another address's proof since this one's last round
+        needs.discard(ASSETS)
+        todo = sorted(n for n in needs if n not in orders)
+        if not todo and not loaded:
             break
-        if ASSETS in needs and lookups.coin_of is None:
-            lookups.coin_of = await hl.asset_coins()
-        for oid in sorted(n for n in needs if n != ASSETS and n not in orders):
+        for oid in todo:
             if asked >= MAX_ORDER_LOOKUPS:
                 orders[oid] = None
                 capped += 1
                 continue
-            orders[oid] = parse_order_status(oid, await hl.post({"type": "orderStatus", "user": a, "oid": oid}))
             asked += 1
+            try:
+                orders[oid] = parse_order_status(oid, await hl.post({"type": "orderStatus", "user": a, "oid": oid}))
+            except Exception:
+                if strict:
+                    raise
+                orders[oid] = None
+                failed += 1
     # a taker fill not proven by the recording: its own transaction, read one by one (a recorded one adds nothing)
     known = {str(t.get("hash", "")).lower() for t in recorded}
     takers = sorted(
@@ -88,7 +130,13 @@ async def prove_history_fills(
     )
     found: set[str] = set()
     for h in takers[:MAX_OWN_TX_LOOKUPS]:
-        body = await hl.explorer({"type": "txDetails", "hash": h})
+        try:
+            body = await hl.explorer({"type": "txDetails", "hash": h})
+        except Exception:
+            if strict:
+                raise
+            failed += 1
+            continue
         tx = body.get("tx") if isinstance(body, Mapping) else None
         if isinstance(tx, Mapping) and h in OrderIndex([{**tx, "hash": h}], builder, a).builder_hashes:
             found.add(h)
@@ -98,9 +146,13 @@ async def prove_history_fills(
         notes.append(f"{capped} orders beyond the daily orderStatus cap")
     if len(takers) > MAX_OWN_TX_LOOKUPS:
         notes.append(f"{len(takers) - MAX_OWN_TX_LOOKUPS} taker fills beyond the daily lookup cap")
+    if failed:
+        notes.append(f"{failed} reads failed past the deadline: what needed them is not proven")
     ok = {id(f) for i, f in enumerate(candidates) if i in proven}
     kept = [f for f in fills if f.source != "history" or id(f) in ok]
     refused = [f for f in candidates if id(f) not in ok]
     if refused:
         notes.append(f"{len(refused)} history fills not proven as Kokoah orders")
+    if failed:
+        log.warning("proof of %s: %d reads failed past the deadline", a, failed)
     return kept, refused, notes

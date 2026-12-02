@@ -417,16 +417,17 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
     recording: dict[str, Any] = {}  # the recorder's last report, and the loop's chain connection it reads bindings on
 
     async def published() -> list[Any]:
-        if recording.get("client") is None:
-            raise RuntimeError("no chain connection yet")
-        return list(await read_bindings(recording["client"], cfg.netuid))
+        client = recording.get("client")
+        if client is None:
+            raise RuntimeError("no chain connection")
+        return list(await read_bindings(client, cfg.netuid))
 
     async def record_forever() -> None:
         # every bound address's orders, through the day (spec 7.2): beside the loop, so a slow explorer never holds
         # up the weights
         while True:
             try:
-                recording["last"] = await record_step(store, hl, published)
+                recording["last"] = await record_step(store, hl, published, builder=cfg.builder)
             except Exception as exc:  # noqa: BLE001 - a recorder pass never stops the validator
                 log.warning("recorder pass failed: %s", exc)
             await asyncio.sleep(max(1, min(cfg.poll_s, MIN_INTERVAL_S)))
@@ -464,6 +465,7 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                         log.info("step: %s", json.dumps(report, default=str))
                         await asyncio.sleep(cfg.poll_s)
             except Exception as exc:
+                recording["client"] = None  # closed with the pass: the recorder waits for the next one
                 # a chain error (a dropped connection, a failed read) ends the pass, not the validator: it is
                 # recorded, the connection is opened again and the loop goes on
                 if once:

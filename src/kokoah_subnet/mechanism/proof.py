@@ -13,8 +13,8 @@ An order reaches a fill in one of three ways, and each is traced back to the tra
 A client order id proves a fill only when every recorded way an order got that id, up to the fill, traces back to
 orders placed with the scored builder: an id also used by an order without it proves nothing. Where the recording has
 a gap (more transactions between two reads than the explorer lists, or the time before an address's recording
-began), orders could have been placed unseen: the address's open orders are read once the gap is found, and the
-client order ids of every one placed before the gap's end prove nothing on their own from then on; the fills before
+began, or that was forgotten), orders could have been placed unseen: the address's open orders are read once the gap
+is found, and the client order ids of every one of them prove nothing on their own from the gap on; the fills before
 that read, and the fills of those ids, count only by their own taker transaction or by their own order.
 
 Every verdict is reached in one pass over the recorded orders, oldest first (an edit always follows the order it
@@ -47,6 +47,7 @@ class OrderInfo:
     orig_sz: float
     time_ms: int
     cloid: str | None
+    trigger: bool = False  # a stop or take-profit order: its time is its trigger's, not its placement's
 
 
 def parse_order_status(oid: int, body: Any) -> OrderInfo | None:
@@ -67,6 +68,7 @@ def parse_order_status(oid: int, body: Any) -> OrderInfo | None:
             orig_sz=float(order["origSz"]),
             time_ms=int(order["timestamp"]),
             cloid=str(cloid).lower() if cloid else None,
+            trigger=bool(order.get("isTrigger")) or str(order.get("orderType", "Limit")) not in ("Limit", "Market"),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -76,7 +78,7 @@ def parse_order_status(oid: int, body: Any) -> OrderInfo | None:
 class Gap:
     """A span of an address's recording that may hold transactions nobody read: [`start`, `end`], `end` being the
     oldest transaction of the read that found it. `inspected` is when the address's open orders were read after it
-    (None: not yet), and `cloids` the client order ids of those placed by `end`."""
+    (None: not yet), and `cloids` their client order ids: none of them proves a fill alone from `start` on."""
 
     start: int
     end: int
@@ -123,7 +125,13 @@ class OrderIndex:
                 self.cloid_times.setdefault(o.cloid, []).append(o.time_ms)
             self.by_time.setdefault(o.time_ms, []).append(i)
         self.gaps = sorted(gaps, key=lambda g: (g.start, g.end))
-        self.tainted: frozenset[str] = frozenset().union(*(g.cloids for g in self.gaps))
+        self.taint_from: dict[str, int] = {}  # client order id -> from when it proves nothing alone
+        for g in self.gaps:
+            for c in g.cloids:
+                self.taint_from[c] = min(self.taint_from.get(c, g.start), g.start)
+
+    def tainted(self, cloid: str, time_ms: int) -> bool:
+        return time_ms >= self.taint_from.get(cloid, time_ms + 1)
 
     def blind(self, time_ms: int) -> bool:
         """Whether `time_ms` falls between a gap's start and the read of open orders after it (or after a gap whose
@@ -180,7 +188,7 @@ class Evaluation:
 
     def _unanchored(self, cloid: str, until: int) -> Resolution:
         """`cloid` alone, where no gap can hide another order with it."""
-        if cloid in self.ix.tainted or self.ix.blind(until):
+        if self.ix.tainted(cloid, until) or self.ix.blind(until):
             return False
         return self._cloid(cloid, until)
 
@@ -200,6 +208,8 @@ class Evaluation:
             origins = self.ix.origins
             if info.cloid:
                 anchors = [j for j in here if origins[j].cloid == info.cloid]
+            elif info.trigger:
+                anchors = []  # a triggered order's time is its trigger's: an order placed then is another one
             elif self.coin_of is None:
                 return frozenset({ASSETS})
             else:
@@ -242,6 +252,8 @@ def _origins(tx: Mapping[str, Any], builder: str, user: str, builder_hashes: set
         t = int(tx.get("time", 0))
     except (TypeError, ValueError):
         return []
+    if t <= 0:
+        return []
     kind = action.get("type")
     out: list[Origin] = []
     if kind == "order":
@@ -260,20 +272,28 @@ def _origins(tx: Mapping[str, Any], builder: str, user: str, builder_hashes: set
     return out
 
 
-def open_order_cloids(orders: Any, until_ms: int) -> frozenset[str]:
-    """The client order ids of the open orders (`frontendOpenOrders`) placed by `until_ms`, the take-profit and
-    stop-loss orders attached to them included."""
+def unproven_cloids(transactions: Iterable[Mapping[str, Any]], builder: str | None, user: str) -> set[str]:
+    """The client order ids that orders other than placements with `builder` gave (all of them without a builder):
+    what must stay known about transactions that are forgotten."""
+    out: set[str] = set()
+    for tx in transactions:
+        for o in _origins(tx, (builder or "").lower(), user.lower(), set()):
+            if o.cloid and (builder is None or o.ref is not None or not o.builder):
+                out.add(o.cloid)
+    return out
+
+
+def open_order_cloids(orders: Any) -> frozenset[str]:
+    """The client order ids of the open orders (`frontendOpenOrders`), the take-profit and stop-loss orders attached to
+    them included. All of them: a triggered order's time is its trigger's, so its time cannot tell whether it was
+    placed in a gap."""
     out: set[str] = set()
     stack = _maps(orders)
     while stack:
         o = stack.pop()
         inner = o.get("order")
         order: Mapping[str, Any] = inner if isinstance(inner, Mapping) else o
-        try:
-            t = int(order.get("timestamp", 0))
-        except (TypeError, ValueError):
-            t = 0
-        if t <= until_ms and order.get("cloid"):
+        if order.get("cloid"):
             out.add(str(order["cloid"]).lower())
         stack.extend(_maps(order.get("children")))
     return frozenset(out)

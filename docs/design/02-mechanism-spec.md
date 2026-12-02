@@ -127,13 +127,15 @@ builder:
 
 A client order id that fails this (an id also used by another order) gets a second chance from the fill's own
 order: the transaction of its millisecond (`orderStatus`) must be a Kokoah placement of it, or an edit traced back the
-same way. `orderStatus` is read for at most 200 orders a day per address, in order-id order; a proof reads the
-transactions recorded in the 30 days before the day (kept for 45). Where the recording has a gap (a full list whose
-oldest transaction is newer than everything read before, as after a validator was down while an address traded fast,
-and the time before an address's first read), an order could have been placed unseen: the address's open orders
-(`frontendOpenOrders`) are read at once, and from then on the client order ids of every open order placed by the gap's
-end prove nothing alone, nor does any id for a fill between the gap and that read; such fills count only by their own
-taker transaction or by their own order. TWAP fills (their orders are the exchange's slices, never the address's own
+same way (a triggered order's time is its trigger's, so one without a client order id is never matched that way).
+`orderStatus` is read for at most 200 orders a day per address, in order-id order. Where the recording has a gap (a
+full list whose oldest transaction is newer than the newest one read before, as after a validator was down while an
+address traded fast; the time before an address's first read; and transactions forgotten after 45 days), an order
+could have been placed unseen: the address's open orders (`frontendOpenOrders`) are read at once, and from the gap on
+the client order ids of all of them prove nothing alone, nor does any id for a fill between the gap and that read
+(stamped when its answer came); forgotten transactions leave the ids that orders other than Kokoah placements gave in
+the same state. Such fills count only by their own taker transaction or by their own order. Past the deadline a
+failed read leaves unproven only the fills that needed it. TWAP fills (their orders are the exchange's slices, never the address's own
 transactions) are not proven and do not count; no miner has used one. Each validator records on its own, so a
 validator that was down while an address traded fast may count less of it than the others. The file is still fetched after
 06:00 UTC (for the day and the two before it): its hash is recorded, and every fill it lists for a bound address
