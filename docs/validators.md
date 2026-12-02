@@ -1,8 +1,8 @@
 # Validator guide
 
 A Kokoah subnet validator scores every miner once a day from public data and sets weights on chain. It reads each
-linked account's own fills and account history on Hyperliquid, the exchange's daily file of Kokoah builder fills,
-and the chain; it holds no Hyperliquid keys and never trades. Every validator running the same code on the same
+linked account's own orders, fills and account history on Hyperliquid (until 2026-12-02, also the exchange's daily
+file of Kokoah builder fills), and the chain; it holds no Hyperliquid keys and never trades. Every validator running the same code on the same
 public data computes the same scores.
 
 This guide covers setup, configuration, operation and monitoring. What the validator computes is described in the
@@ -210,13 +210,27 @@ All times are UTC.
    writes no file for a day without Kokoah fills: when the file is still missing 8 hours after the day and no miner's
    own history shows a builder fee that day, the day is scored then (a note in the record). Otherwise the validator
    waits up to 12 hours; after that it scores the day from the miners' own histories alone and records why (an
-   error, shown by `validator check`).
+   error, shown by `validator check`). **From 2026-12-03 (spec 7.2)** the file is not waited for: every day is
+   scored at 01:00 UTC from the miners' own histories, each fill proven from the account's order transactions the
+   validator recorded through the day (below). The file is still fetched after 06:00 for the day and the two before
+   it, and each of its fills of a linked account that the day did not count is recorded as an error
+   (`file check`), for the operator to look into; the scored day stands.
 3. **The data plane.** For every linked account: its own fill history (the primary source, merged with the file;
    a fill seen only in the history counts once its order is confirmed as a Kokoah order from the account's own
    signed transactions), its recorded account values (the daily average, recorded; no floor from 2026-11-27), flows and positions, and the
    accounts linked to it (to name counterparties and detect self-dealing). Every bound account's link and every
    agent machine are checked, and the unlinks the addresses signed are read from the subnet's service (each
    signature is checked; every unlink seen is kept).
+   **The recorder** (all day, from spec 7.2): the validator reads every linked account's latest transactions on the
+   exchange's explorer (it lists the latest 300) every 1 to 5 minutes, faster the busier the account, and keeps its
+   order transactions (`explorer_txs`: only what the proof reads of each, up to 30,000 orders per account and UTC
+   day), so a day's fills can be traced back to orders placed with Kokoah's builder.
+   An account that made more transactions between two reads than the explorer lists leaves a gap
+   (`recording_gaps`, and an error in the log), and so does an account past the daily 30,000 for the rest of that
+   day; the validator then reads the account's open orders, and the orders
+   that were open by then need a stricter proof. The recorder runs beside the loop and never holds up the weights,
+   and forgets what is older than 45 days. A validator records from the moment it runs, so keep it running: a
+   validator down for a while during heavy trading may count less of a busy account's day than the others.
 4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, and the two
    rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long
@@ -367,9 +381,9 @@ The scripts and unit files are copied again, so changes to them take effect too.
 or is enabled, and prints the command that stops them. Run again later, it never installs a release older than the
 one recorded unless given `--allow-older`, and never one whose code cannot work with the record as it is now.
 
-- **Parameter changes** are versioned in the code, announced at least seven days before they take effect, and
-  published in every daily artifact as the mechanism's version. Such a change reaches main on the day it takes
-  effect, so every updater installs it that day; with systemd, nothing changes until you update.
+- **Parameter changes** are versioned in the code and published in every daily artifact as the mechanism's version.
+  Such a change reaches main by the day it takes effect, so every updater installs it in time; with systemd, nothing
+  changes until you update.
 - **New agent harness images** become valid only when their digest is added to the approved list in the code
   (`src/kokoah_subnet/agent/images.py`), so they arrive with an update. Each approved image is a reproducible build:
   `deploy/agent/build.sh <commit>` rebuilds it and prints the same digest.
@@ -390,7 +404,8 @@ one recorded unless given `--allow-older`, and never one whose code cannot work 
 | Symptom | What to check |
 |---|---|
 | Weights are not accepted | The hotkey needs a validator permit (enough stake); the chain also limits how often weights can be set. |
-| A day stays pending | The builder file is late: for 8 hours on any day, and up to 12 when a miner's history shows builder fees; then the day is scored from the histories. Check the log and `validator check`. |
+| A day stays pending | Before 2026-12-03: the builder file is late, for 8 hours on any day, and up to 12 when a miner's history shows builder fees; then the day is scored from the histories. From 2026-12-03 a day is scored at 01:00 UTC; a failed read retries within the hour. Check the log and `validator check`. |
+| `recorder` or `file check` errors | A recording gap (the validator was down or slow while an account traded fast) or a file fill the day did not count: compare the day with another validator's `/days/<day>`. |
 | Errors about the exchange's API | Public rate limits or an outage; the day is retried within the hour. A dedicated endpoint (`--hl-info-url`) avoids rate limits. |
 | "no TAO perpetual" | Pass `--tao-usd-fallback <price>`. |
 | No verified agents | `--agent-service https://api.kokoah.com/miners` must be set and reachable. |

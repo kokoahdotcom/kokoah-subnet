@@ -14,12 +14,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import case, create_engine, delete, func, insert, select, text
+from sqlalchemy import case, create_engine, delete, func, insert, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 
 from kokoah_subnet.binding import AcceptedBinding, Unlink
 from kokoah_subnet.mechanism import DEFAULT, MinerState
 from kokoah_subnet.mechanism.eligibility import DayReturn, day_twr
+from kokoah_subnet.mechanism.proof import Gap, unproven_cloids
 from kokoah_subnet.mechanism.skill import daily_return
 
 from . import schema as S
@@ -1025,6 +1026,211 @@ class Store:
                 )
             ).scalar()
         return float(total or 0.0)
+
+    # ----- recorded transactions (spec 7.2 proof) -------------------------------------------------------------
+
+    def put_explorer_txs(self, address: str, txs: Iterable[Mapping[str, Any]], source: str = "read") -> int:
+        """Keep an address's transactions not recorded yet (one row per transaction hash); returns how many were new."""
+        a = address.lower()
+        rows: dict[str, Mapping[str, Any]] = {}
+        for t in txs:
+            if isinstance(t, Mapping) and t.get("hash"):
+                rows.setdefault(str(t["hash"]).lower(), t)
+        if not rows:
+            return 0
+        with self._engine.begin() as c:
+            known = {
+                str(h)
+                for (h,) in c.execute(
+                    select(S.explorer_txs.c.hash).where(
+                        S.explorer_txs.c.address == a, S.explorer_txs.c.hash.in_(list(rows))
+                    )
+                )
+            }
+            new = 0
+            for h, t in rows.items():
+                if h in known:
+                    continue
+                raw = t.get("action")
+                action: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+                try:
+                    time_ms = int(t.get("time", 0))
+                except (TypeError, ValueError):
+                    continue
+                c.execute(
+                    insert(S.explorer_txs).values(
+                        address=a,
+                        hash=h[:80],
+                        time_ms=time_ms,
+                        signer=str(t.get("user", "")).lower()[:42] or None,
+                        kind=str(action.get("type", ""))[:24] or None,
+                        action=dict(action),
+                        error=str(t["error"]) if t.get("error") else None,
+                        source=source,
+                        recorded_at=_now(),
+                    )
+                )
+                new += 1
+        return new
+
+    def explorer_txs(self, address: str, since_ms: int | None = None) -> list[dict[str, Any]]:
+        """An address's recorded transactions (oldest first), as the explorer gives them."""
+        q = select(
+            S.explorer_txs.c.hash, S.explorer_txs.c.time_ms, S.explorer_txs.c.signer, S.explorer_txs.c.action,
+            S.explorer_txs.c.error,
+        ).where(S.explorer_txs.c.address == address.lower())  # fmt: skip
+        if since_ms is not None:
+            q = q.where(S.explorer_txs.c.time_ms >= since_ms)
+        with self._engine.connect() as c:
+            rows = c.execute(q.order_by(S.explorer_txs.c.time_ms, S.explorer_txs.c.id)).all()
+        return [{"hash": h, "time": int(t), "user": u, "action": a or {}, "error": e} for h, t, u, a, e in rows]
+
+    def put_recording_gap(self, address: str, from_ms: int, to_ms: int) -> None:
+        a = address.lower()
+        with self._engine.begin() as c:
+            seen = c.execute(
+                select(S.recording_gaps.c.id).where(
+                    S.recording_gaps.c.address == a,
+                    S.recording_gaps.c.from_ms == int(from_ms),
+                    S.recording_gaps.c.to_ms == int(to_ms),
+                )
+            ).first()
+            if seen is None:
+                c.execute(
+                    insert(S.recording_gaps).values(address=a, from_ms=int(from_ms), to_ms=int(to_ms), found_at=_now())
+                )
+
+    def recording_gaps(self, address: str) -> list[Gap]:
+        """An address's recording gaps, oldest first, with what the read of its open orders after each found."""
+        with self._engine.connect() as c:
+            rows = c.execute(
+                select(
+                    S.recording_gaps.c.from_ms, S.recording_gaps.c.to_ms, S.recording_gaps.c.inspected_ms,
+                    S.recording_gaps.c.cloids,
+                )
+                .where(S.recording_gaps.c.address == address.lower())
+                .order_by(S.recording_gaps.c.from_ms, S.recording_gaps.c.to_ms)
+            ).all()  # fmt: skip
+        return [
+            Gap(int(a), int(z), int(i) if i is not None else None, frozenset(str(x) for x in (ids or [])))
+            for a, z, i, ids in rows
+        ]
+
+    def inspect_recording_gaps(
+        self, address: str, inspected_ms: int, cloids: Iterable[str], gap_ids: Iterable[int] | None = None
+    ) -> int:
+        """Mark the address's gaps whose open orders were not read yet (those of `gap_ids` only, when given: the ones
+        found before the read) as read at `inspected_ms`, with the client order ids of those open orders; returns how
+        many."""
+        a = address.lower()
+        ids = sorted(set(cloids))
+        targets = self.uninspected_gaps(a) if gap_ids is None else sorted(set(gap_ids))
+        n = 0
+        with self._engine.begin() as c:
+            for gid in targets:
+                n += (
+                    c.execute(
+                        S.recording_gaps.update()
+                        .where(
+                            S.recording_gaps.c.id == gid,
+                            S.recording_gaps.c.address == a,
+                            S.recording_gaps.c.inspected_ms.is_(None),
+                        )
+                        .values(inspected_ms=int(inspected_ms), cloids=ids)
+                    ).rowcount
+                    or 0
+                )
+        return n
+
+    def uninspected_gaps(self, address: str, ended_by_ms: int | None = None) -> list[int]:
+        """The ids of the address's gaps whose open orders were not read yet (those over by `ended_by_ms`, if given)."""
+        q = select(S.recording_gaps.c.id).where(
+            S.recording_gaps.c.address == address.lower(), S.recording_gaps.c.inspected_ms.is_(None)
+        )
+        if ended_by_ms is not None:
+            q = q.where(S.recording_gaps.c.to_ms <= int(ended_by_ms))
+        with self._engine.connect() as c:
+            rows = c.execute(q.order_by(S.recording_gaps.c.id)).all()
+        return [int(r[0]) for r in rows]
+
+    def known_tx_hashes(self, address: str, hashes: Iterable[str]) -> set[str]:
+        """Which of `hashes` the address's recording holds."""
+        wanted = sorted({str(h).lower() for h in hashes})
+        out: set[str] = set()
+        with self._engine.connect() as c:
+            for i in range(0, len(wanted), 500):
+                out |= {
+                    str(h)
+                    for (h,) in c.execute(
+                        select(S.explorer_txs.c.hash).where(
+                            S.explorer_txs.c.address == address.lower(), S.explorer_txs.c.hash.in_(wanted[i : i + 500])
+                        )
+                    )
+                }
+        return out
+
+    def prune_recording(self, before_ms: int, builder: str | None = None) -> int:
+        """Forget recorded transactions older than `before_ms`; returns how many. Forgetting is a gap from the start:
+        per address, one gap (0, `before_ms`) keeps the client order ids that orders other than `builder`'s
+        placements gave (`unproven_cloids`), with those of the gaps it absorbs (inspected, and over, before it)."""
+        before = int(before_ms)
+        with self._engine.begin() as c:
+            old = c.execute(
+                select(
+                    S.explorer_txs.c.address, S.explorer_txs.c.hash, S.explorer_txs.c.time_ms, S.explorer_txs.c.signer,
+                    S.explorer_txs.c.action, S.explorer_txs.c.error,
+                ).where(S.explorer_txs.c.time_ms < before)
+            ).all()  # fmt: skip
+            absorbed = (
+                S.recording_gaps.c.to_ms <= before,
+                S.recording_gaps.c.inspected_ms.is_not(None),
+                S.recording_gaps.c.inspected_ms <= before,
+            )
+            gone = c.execute(
+                select(S.recording_gaps.c.id, S.recording_gaps.c.address, S.recording_gaps.c.cloids).where(*absorbed)
+            ).all()
+            by_address: dict[str, list[dict[str, Any]]] = {}
+            for a, h, t, u, act, e in old:
+                tx = {"hash": h, "time": int(t), "user": u, "action": act or {}, "error": e}
+                by_address.setdefault(str(a), []).append(tx)
+            taint: dict[str, set[str]] = {a: unproven_cloids(txs, builder, a) for a, txs in by_address.items()}
+            for _gid, a, ids in gone:
+                taint.setdefault(str(a), set()).update(str(x) for x in (ids or []))
+            if gone:
+                c.execute(delete(S.recording_gaps).where(*absorbed))
+            for a, ids in taint.items():
+                c.execute(
+                    insert(S.recording_gaps).values(
+                        address=a, from_ms=0, to_ms=before, inspected_ms=0, cloids=sorted(ids), found_at=_now()
+                    )
+                )
+            n = c.execute(delete(S.explorer_txs).where(S.explorer_txs.c.time_ms < before)).rowcount or 0
+            # the recorder's daily counts (`rec_count:<address>:<day>`, `rec_capped:…`) of the days forgotten
+            counts = c.execute(
+                select(S.meta.c.key).where(or_(S.meta.c.key.like("rec_count:%"), S.meta.c.key.like("rec_capped:%")))
+            ).all()
+            stale = [
+                k
+                for (k,) in counts
+                if k.rsplit(":", 1)[-1].isdigit() and int(k.rsplit(":", 1)[-1]) * 86_400_000 < before - 86_400_000
+            ]
+            for i in range(0, len(stale), 500):
+                c.execute(delete(S.meta).where(S.meta.c.key.in_(stale[i : i + 500])))
+        return int(n)
+
+    def fill_keys(self, day: str) -> dict[tuple[str, str, int, float, float, str], int]:
+        """The day's recorded fills by their match key (address, coin, second, price, size, side), counted."""
+        out: dict[tuple[str, str, int, float, float, str], int] = {}
+        with self._engine.connect() as c:
+            rows = c.execute(
+                select(
+                    S.fills.c.address, S.fills.c.coin, S.fills.c.time_ms, S.fills.c.px, S.fills.c.sz, S.fills.c.side
+                ).where(S.fills.c.day == day)
+            ).all()
+        for a, coin, t, px, sz, side in rows:
+            key = (str(a).lower(), str(coin), int(t) // 1000, float(px), float(sz), str(side))
+            out[key] = out.get(key, 0) + 1
+        return out
 
     def put_file(self, day: str, sha256: str, fills: int, **fields: Any) -> None:
         with self._engine.begin() as c:

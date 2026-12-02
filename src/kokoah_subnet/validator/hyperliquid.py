@@ -33,6 +33,11 @@ WEIGHTS: dict[str, int] = {
     "subAccounts": 2,
     "candleSnapshot": 20,
     "portfolio": 20,
+    "orderStatus": 2,
+    "frontendOpenOrders": 20,
+    "meta": 20,
+    "spotMeta": 20,
+    "perpDexs": 20,
     # explorer requests (an address's own transactions, one transaction)
     "userDetails": 40,
     "txDetails": 40,
@@ -206,6 +211,21 @@ class HyperliquidInfo:
         with `dex`, its names written `dex:COIN`)."""
         body: dict[str, Any] = {"type": "meta", "dex": dex} if dex else {"type": "meta"}
         return {str(asset["name"]) for asset in (await self.post(body))["universe"]}
+
+    async def asset_coins(self) -> dict[int, str]:
+        """The coin of every asset index an order names (`a`), as fills write it: the main perpetuals by their place in
+        `meta`, spot pairs at 10,000 + their index (`spotMeta`), and a builder-deployed exchange's perpetuals at
+        100,000 + 10,000 x its place in `perpDexs` + their place in its own `meta` ("xyz:NVDA")."""
+        out = {i: str(a["name"]) for i, a in enumerate((await self.post({"type": "meta"}))["universe"])}
+        for pair in (await self.post({"type": "spotMeta"}))["universe"]:
+            out[10_000 + int(pair["index"])] = str(pair["name"])
+        dexes = await self.post({"type": "perpDexs"})
+        for k, dex in enumerate(dexes if isinstance(dexes, list) else []):
+            if k == 0 or not isinstance(dex, Mapping) or not dex.get("name"):
+                continue
+            universe = (await self.post({"type": "meta", "dex": str(dex["name"])}))["universe"]
+            out.update({100_000 + 10_000 * k + i: str(a["name"]) for i, a in enumerate(universe)})
+        return out
 
     async def spot_names(self) -> set[str]:
         """The names of the exchange's spot pairs as fills and candles write them ("PURR/USDC", "@107"), from

@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-SPEC_VERSION = "7.1"
+SPEC_VERSION = "7.2"
 
 
 @dataclass(frozen=True)
@@ -89,6 +89,13 @@ class Params:
     # six or seven), a day on which no bound address's own history shows a builder fee is scored at once; until then a
     # missing file is simply waited for
     file_quiet_hours: float = 8.0
+    # from `recorded_proof_from` on (spec 7.2): a day is scored `score_after_hours` after it ends from the addresses'
+    # own fill histories alone, each fill that paid a builder fee proven to come from an order the address signed with
+    # Kokoah's builder, from the transactions recorded through the day (validator/recorder.py); the exchange's builder
+    # file is never waited for and never counted, only compared once it comes. Every validator switches on that day,
+    # whenever it updated
+    recorded_proof_from: str = "2026-12-03"
+    score_after_hours: float = 1.0
     max_linked_accounts: int = 25  # linked accounts per address whose trades are read to name counterparties
     # exclusions (section 3)
     mark_clip: float = 0.005
@@ -138,6 +145,8 @@ class Params:
             raise ValueError("equity_min_points must be at least 2")
         if not 0 < self.file_quiet_hours <= self.file_deadline_hours:
             raise ValueError("file_quiet_hours must be in (0, file_deadline_hours]")
+        if not 0 <= self.score_after_hours < self.file_deadline_hours:
+            raise ValueError("score_after_hours must be in [0, file_deadline_hours)")
 
     @property
     def builder_fee_bps(self) -> float:
@@ -165,6 +174,10 @@ class Params:
     def no_smoothing(self, day: str) -> bool:
         """Whether `day`'s fee credit counts on that day only (spec 7.1), not smoothed into later days."""
         return day >= self.no_smoothing_from
+
+    def recorded_proof(self, day: str) -> bool:
+        """Whether `day` is scored from the histories and recorded orders alone, at a fixed hour (spec 7.2)."""
+        return day >= self.recorded_proof_from
 
     def spot_counts(self, day: str) -> bool:
         """Whether `day`'s spot fills count for the volume pool (spec 6.9)."""

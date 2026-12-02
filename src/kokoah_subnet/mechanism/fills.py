@@ -41,6 +41,7 @@ class Fill:
     source: str = "file"  # "file" (builder file only), "history" (the address's own history only), "both"
     hash: str | None = None  # the transaction that produced the fill (history fills only)
     start_position: float | None = None  # the coin's position size just before the fill (history fills only)
+    oid: int | None = None  # the exchange's id of the order that filled (history fills only)
 
     @property
     def notional(self) -> float:
@@ -141,6 +142,7 @@ def parse_user_fills(user: str, records: Iterable[Mapping[str, Any]]) -> list[Fi
         tid = r.get("tid")
         cloid = r.get("cloid")
         tx = r.get("hash")
+        oid = r.get("oid")
         out.append(
             Fill(
                 time_ms=int(r["time"]),
@@ -159,6 +161,7 @@ def parse_user_fills(user: str, records: Iterable[Mapping[str, Any]]) -> list[Fi
                 source="history",
                 hash=str(tx).lower() if tx else None,
                 start_position=float(r["startPosition"]) if r.get("startPosition") not in (None, "") else None,
+                oid=int(oid) if oid is not None else None,
             )
         )
     return out

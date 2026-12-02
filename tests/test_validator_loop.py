@@ -178,6 +178,7 @@ def _info_handler(request: httpx.Request) -> httpx.Response:
         txs = [
             {
                 "hash": f"0xtx{r['tid']}",
+                "time": r["time"],
                 "user": user,
                 "error": None,
                 "action": {
@@ -1784,6 +1785,82 @@ async def test_one_accounts_explorer_failure_affects_only_that_account_after_the
     await hl.close()
 
 
+async def test_a_spec_7_2_day_is_scored_from_the_histories_and_the_recorded_orders(tmp_path: Path) -> None:
+    """From spec 7.2 the builder file is never read: a history fill counts once its order traces back to one the
+    address signed with Kokoah's builder (all 24 of A's); B's file fills, absent from its history, do not count. The
+    file, once it comes, is only compared: B's ten fills show as not counted."""
+    from kokoah_subnet.mechanism.fills import parse_builder_csv
+    from kokoah_subnet.validator.builder_feed import NotPublished
+    from kokoah_subnet.validator.loop import compare_file
+
+    cfg, store, hl, chain, addr_a, addr_b = _setup(tmp_path)
+    HISTORY[addr_a] = _history_of_file_fills()
+    params = replace(DEFAULT, recorded_proof_from=DAY)
+    with pytest.raises(NotPublished):
+        await collect_and_score(cfg, DAY, store, hl, chain, params, now_ts=EARLY - 60)
+    result = await collect_and_score(cfg, DAY, store, hl, chain, params, now_ts=EARLY)
+    records = {r.hotkey: r for r in result.records}
+    assert records[HK_A].fees.fills == 24 and records[HK_A].fees.builder_fee == pytest.approx(300.0)
+    assert HK_B not in records or records[HK_B].fees.fills == 0
+    assert store.file(DAY) == ("", 0)  # no file read
+    assert store.execute_sql(f"select message from errors where stage = 'builder' and day = '{DAY}'") == []
+    assert TX_LOOKUPS == []  # the recording held every order
+    missed = compare_file(store, DAY, parse_builder_csv(_csv(addr_a, addr_b)))
+    assert list(missed) == [addr_b] and missed[addr_b][0] == 10 and missed[addr_b][1] == pytest.approx(50.0)
+    rows = store.execute_sql("select address, message from errors where stage = 'file check'")
+    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not in the day's record"}]
+    await hl.close()
+
+
+async def test_a_spec_7_2_day_refuses_history_fills_of_another_builders_orders(tmp_path: Path) -> None:
+    cfg, store, hl, chain, addr_a, _ = _setup(tmp_path)
+    HISTORY[addr_a] = _history_of_file_fills()
+    OTHER_BUILDER.add(addr_a)  # its four fills after midday came from orders that paid another builder
+    result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, recorded_proof_from=DAY))
+    assert {r.hotkey: r for r in result.records}[HK_A].fees.fills == 20
+    notes = store.execute_sql(f"select address, message from errors where stage = 'builder' and day = '{DAY}'")
+    assert notes == [{"address": addr_a, "message": "4 history fills not proven as Kokoah orders"}]
+    await hl.close()
+
+
+async def test_a_spec_7_2_day_waits_until_an_hour_after_it_ends(tmp_path: Path) -> None:
+    """Every validator starts the day at the same hour, so their reads of the addresses' histories line up."""
+    from kokoah_subnet.validator.loop import scoring_due
+
+    cfg, store, hl, _, _, _ = _setup(tmp_path)
+    params = replace(DEFAULT, recorded_proof_from=DAY)
+    end = DAY_MS / 1000 + 86_400
+    assert not scoring_due(cfg, store, end + 3599, DAY, params)
+    assert scoring_due(cfg, store, end + 3600, DAY, params)
+    assert scoring_due(cfg, store, end + 60, DAY)  # before spec 7.2 a day is tried as soon as it ends
+    await hl.close()
+
+
+async def test_the_recheck_compares_a_late_file_with_a_spec_7_2_days_fills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kokoah_subnet.validator import loop
+
+    cfg, store, hl, chain, addr_a, addr_b = _setup(tmp_path)
+    HISTORY[addr_a] = _history_of_file_fills()
+    params = replace(DEFAULT, recorded_proof_from=DAY)
+    end = DAY_MS / 1000 + 86_400
+    await step(cfg, store, hl, chain, wallet=WALLET, params=params, now=end + 3600)  # scored at 01:00, no re-check
+    assert store.execute_sql("select count(*) as n from errors where stage = 'file check'") == [{"n": 0}]
+    file: bytes = lz4.frame.compress(_csv(addr_a, addr_b).encode())
+
+    async def published(builder: str, day: str, base_url: str) -> bytes:
+        assert day == DAY  # the days before were never scored here
+        return file
+
+    monkeypatch.setattr(loop, "download", published)
+    report = await step(cfg, store, hl, chain, wallet=WALLET, params=params, now=end + 7 * 3600)
+    assert report["file_recheck"] == {"day": DAY, "changed": False}
+    rows = store.execute_sql("select address, message from errors where stage = 'file check'")
+    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not in the day's record"}]
+    await hl.close()
+
+
 def _unlinks_service(rows: list[dict[str, Any]], fail: bool = False) -> httpx.AsyncClient:
     def answer(request: httpx.Request) -> httpx.Response:
         if fail:
@@ -2199,7 +2276,9 @@ async def test_a_failed_pass_does_not_end_the_loop(tmp_path: Path, monkeypatch: 
 
     passes: list[str] = []
 
-    async def one_pass(cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None) -> Any:
+    async def one_pass(
+        cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None, params: Any = None
+    ) -> Any:
         passes.append(client)
         if len(passes) == 1:
             raise RuntimeError("websocket closed")
@@ -2255,7 +2334,9 @@ async def test_weights_go_out_every_pass_while_a_long_scoring_pass_runs(
 
     chain_passes: list[str] = []
 
-    async def chain(cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None) -> Any:
+    async def chain(
+        cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None, params: Any = None
+    ) -> Any:
         chain_passes.append(client)
         if len(chain_passes) == 3:
             release.set()  # the scoring pass finishes while the loop goes on

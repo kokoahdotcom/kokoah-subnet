@@ -77,6 +77,7 @@ from .hyperliquid import (
     sub_accounts,
     transfer_partners,
 )
+from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
 
@@ -330,12 +331,20 @@ async def collect_and_score(
     """Fetch everything for `day` (a completed UTC day), store it, score it, store the result."""
     start_ms, end_ms = day_bounds_ms(day)
     spot = params.spot_counts(day)  # whether the day's spot fills count for the volume pool (spec 6.9)
+    # from spec 7.2: scored from the histories and the recorded orders alone, the builder file never waited for
+    proof_day = params.recorded_proof(day)
     clock = now_ts if now_ts is not None else datetime.now(tz=UTC).timestamp()
+    if proof_day and clock * 1000 < end_ms + params.score_after_hours * 3_600_000:
+        raise NotPublished(f"{day} is scored {params.score_after_hours:g} h after it ends")
     away_s = 2 * max(cfg.retry_missing_s, cfg.poll_s)
     past_deadline = clock >= retry_deadline(store, day, clock, end_ms, params, cfg.retry_grace_hours, away_s)
+    lookups = Lookups()
     try:
-        data, downloaded = await fetch_builder_file(cfg, day)
-        file_missing = False
+        if proof_day:
+            data, downloaded, file_missing = b"", False, False
+        else:
+            data, downloaded = await fetch_builder_file(cfg, day)
+            file_missing = False
     except NotPublished:
         # the exchange writes a day's file usually two to three hours after the day ends (at times six or seven), and
         # none when its part of the day had no fills: until `file_quiet_hours` the file is simply waited for; after it,
@@ -360,7 +369,8 @@ async def collect_and_score(
     previous = {n["uid"]: n for n in store.latest_neurons(before_day=day)}
     store.put_neurons(day, snap.block, [n.as_row() for n in snap.neurons])
     committed = await read_file_commitment(client, cfg.netuid, snap.owner_hotkey)
-    hash_matches: bool | None = None if committed is None or committed[0] != day else committed[1] == digest
+    unmatched = committed is None or committed[0] != day or proof_day  # from spec 7.2 no file is read
+    hash_matches: bool | None = None if unmatched or committed is None else committed[1] == digest
     if hash_matches is False:
         log.warning("builder file hash for %s differs from the operator's commitment", day)
 
@@ -491,6 +501,11 @@ async def collect_and_score(
             log.info("no builder file for %s past the deadline: scoring from the addresses' histories", day)
             late = f"not published by the deadline ({busy}); scored from histories"
             store.put_error(day, None, None, "builder file", late)
+    if proof_day:
+        store.put_note(
+            day, None, None, "builder file",
+            "spec 7.2: scored from the histories and the recorded orders; the builder file is compared once it comes",
+        )  # fmt: skip
     store.put_file(
         day,
         digest,
@@ -835,7 +850,22 @@ async def collect_and_score(
             )
         merged = merge_sources(own, public, params.builder_fee_rate, strict=spot)
         candidates = [f for f in merged if f.source == "history"]
-        if candidates:
+        if candidates and proof_day:
+            # spec 7.2: each candidate's order traced back to one the address signed with Kokoah's builder, from its
+            # transactions recorded through the day (validator/recorder.py)
+            try:
+                merged, _refused, notes = await prove_history_fills(
+                    hl, store, address, builder, merged, lookups, strict=not past_deadline
+                )
+            except Exception as exc:
+                store.put_error(day, hk, address, "builder", f"orders unavailable: {exc}")
+                if not past_deadline:
+                    raise RuntimeError(f"orders of {address} unavailable: {exc}") from exc
+                merged = [f for f in merged if f.source != "history"]
+                notes = [f"{len(candidates)} history fills not proven: the address's transactions could not be read"]
+            for note in notes:
+                store.put_note(day, hk, address, "builder", note)
+        elif candidates:
             # the history does not name the builder: each candidate's order must be one the address signed with
             # Kokoah's builder (its own transactions on the explorer)
             takers = {f.hash for f in candidates if f.crossed and f.hash}

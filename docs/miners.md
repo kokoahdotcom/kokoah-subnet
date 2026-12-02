@@ -105,9 +105,10 @@ uv run kokoah-subnet miner show --network finney --netuid 39
 
 Your hotkey should appear with your address and a valid signature.
 
-A link counts for every day scored after it is accepted. A day is scored a few hours after it ends, so a link made
-today covers all of today's trades, including those made before you linked. Days scored before your link was
-accepted never pay.
+A link counts for every day scored after it is accepted. From 2026-12-03 a day is scored at 01:00 UTC (until then, a
+few hours after it ends), so a link made today covers all of today's trades, including those made before you linked.
+Trade from the linked account itself: a sub-account's or a vault's trades are its own, not the linked account's. Days
+scored before your link was accepted never pay.
 
 ## 5. Trade
 
@@ -184,8 +185,9 @@ that had trading.
 
 If nobody qualifies for the skill reward on a day, the volume reward takes the whole emission.
 
-**When.** Each UTC day is scored after it ends, usually within a few hours (validators wait up to 12 hours for the
-exchange's daily builder file, then score from your own trade history). Validators set weights every tempo (360
+**When.** Each UTC day is scored after it ends: from 2026-12-03 at 01:00 UTC, from your own trade history, each fill
+checked against the orders your account placed through Kokoah (validators record them through the day). Before
+then validators waited up to 12 hours for the exchange's daily builder file. TWAP orders are not counted. Validators set weights every tempo (360
 blocks, about 72 minutes), and the chain pays your hotkey in the subnet's alpha each tempo. Rewards accrue as stake
 on your hotkey; manage them with `btcli stake`.
 

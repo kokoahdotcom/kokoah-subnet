@@ -296,6 +296,38 @@ ledger_updates = Table(  # deposits, withdrawals, transfers: the raw ledger reco
     UniqueConstraint("address", "time_ms", "hash", "type", name="uq_ledger"),
 )
 
+explorer_txs = Table(  # each bound address's own order transactions, recorded through the day (spec 7.2 proof)
+    "explorer_txs",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("address", String(42), nullable=False),
+    Column("hash", String(80), nullable=False),
+    Column("time_ms", BigInteger, nullable=False),
+    Column(
+        "signer", String(42)
+    ),  # the explorer's `user`: the account it acts for (the address for the ones that count)
+    Column("kind", String(24)),  # order | modify | batchModify
+    Column("action", JSON),  # the signed action as the explorer gives it (orders, builder, edits)
+    Column("error", Text),
+    Column("source", String(16)),  # read (the recorder) | lookup (a taker fill's own transaction, read when scoring)
+    Column("recorded_at", DateTime(timezone=True)),
+    UniqueConstraint("address", "hash", name="uq_explorer_tx"),
+    Index("ix_explorer_txs_address_time", "address", "time_ms"),
+)
+
+recording_gaps = Table(  # stretches that may hold transactions nobody read (and the time before recording began)
+    "recording_gaps",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("address", String(42), nullable=False, index=True),
+    Column("from_ms", BigInteger, nullable=False),  # since the last read (0: before the address was first read)
+    Column("to_ms", BigInteger, nullable=False),  # the oldest transaction of the read that found it
+    Column("inspected_ms", BigInteger),  # when the address's open orders were read after it (NULL: not yet)
+    Column("cloids", JSON),  # the client order ids of those open orders placed by to_ms
+    Column("found_at", DateTime(timezone=True)),
+    UniqueConstraint("address", "from_ms", "to_ms", name="uq_recording_gap"),
+)
+
 positions = Table(  # end-of-day positions per coin (the mirror rule reads notional)
     "positions",
     metadata,
