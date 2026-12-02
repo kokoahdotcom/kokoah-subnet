@@ -668,10 +668,14 @@ def test_a_transaction_is_kept_as_what_a_proof_reads_of_it() -> None:
     assert compact_tx({"hash": "0x05", "time": T0, "user": ME, "action": {"type": "cancel"}}) is None
     assert compact_tx({"hash": "0x06", "time": T0, "user": ME, "action": "order"}) is None
     # and a proof reads the same from it as from the whole transaction
-    txs = [_order(T0, "0x10", C1), _modify(T0 + 5, "0x11", C1, C2), batch]
+    txs = [_order(T0, "0x10", C1), _modify(T0 + 5, "0x11", C1, C2), batch, _order(T0 + 20, "0x12")]
     small = [c for c in (compact_tx(t) for t in txs) if c is not None]
-    for f in (_fill(T0 + 3, C1), _fill(T0 + 6, C2), _fill(T0 + 9, C3)):
-        assert _r(OrderIndex(small, BUILDER, ME), f) == _r(OrderIndex(txs, BUILDER, ME), f)
+    orders = {9: _info(9, T0 + 20)}  # the order without a client order id, matched at its millisecond
+    for f in (_fill(T0 + 3, C1), _fill(T0 + 6, C2), _fill(T0 + 9, C3), _fill(T0 + 30, oid=9)):
+        assert _r(OrderIndex(small, BUILDER, ME), f, orders, COINS) == _r(
+            OrderIndex(txs, BUILDER, ME), f, orders, COINS
+        )
+    assert _r(OrderIndex(small, BUILDER, ME), _fill(T0 + 30, oid=9), orders, COINS) is True
 
 
 def test_a_read_keeps_no_failed_transaction_and_knows_its_own(tmp_path: Path) -> None:
@@ -697,10 +701,45 @@ async def test_past_the_daily_cap_the_rest_of_the_day_is_a_gap(tmp_path: Path, m
     save_read(store, ME, [_order(day_end + 10, "0xaa", C2), _order(T0 + 9, "0x09", C1)])
     assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x00", "0x01", "0x02", "0xaa"]
     assert len(store.recording_gaps(ME)) == 1
-    # its open orders are read only once the day is over
+    # one listed late, from before the gap, is not kept either: the gap starts from it
+    save_read(store, ME, [_order(T0 + 2, "0x2b", C3)])
+    assert "0x2b" not in {r["hash"] for r in store.explorer_txs(ME)}
+    assert store.recording_gaps(ME) == [Gap(T0 + 2, day_end, None), Gap(T0 + 3, day_end, None)]
+    # its open orders are read only once the day is over, by the margin (the exchange's clock may be behind)
     asked: list[dict[str, Any]] = []
     hl = _explorer({"frontendOpenOrders": [{"cloid": C1, "children": []}]}, asked)
     assert await inspect_gaps(hl, store, ME, now=(T0 + 60_000) / 1000) == 0 and asked == []
-    assert await inspect_gaps(hl, store, ME, now=(day_end + 1) / 1000) == 1
-    assert store.recording_gaps(ME) == [Gap(T0 + 3, day_end, day_end + 1 + INSPECT_MARGIN_MS, frozenset({C1}))]
+    assert await inspect_gaps(hl, store, ME, now=(day_end + 1) / 1000) == 0 and asked == []
+    late = day_end + 1 + INSPECT_MARGIN_MS
+    assert await inspect_gaps(hl, store, ME, now=late / 1000) == 2
+    assert {g.inspected for g in store.recording_gaps(ME)} == {late + INSPECT_MARGIN_MS}
     await hl.close()
+
+
+def test_every_kept_transaction_counts_toward_the_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One that places no order still takes a place under the cap (it is stored)."""
+    monkeypatch.setattr(recorder, "MAX_ORDERS_PER_DAY", 3)
+    store = Store(tmp_path / "v.sqlite")
+    save_read(store, ME, _txs(T0, 5))  # order actions without orders
+    assert len(store.explorer_txs(ME)) == 3 and len(store.recording_gaps(ME)) == 1
+
+
+def test_a_failed_write_never_leaves_a_capped_day_without_its_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recorder, "MAX_ORDERS_PER_DAY", 3)
+    store = Store(tmp_path / "v.sqlite")
+    day_end = (T0 // 86_400_000 + 1) * 86_400_000 - 1
+    txs = [_order(T0 + i, f"0x{i:02x}", C1) for i in reversed(range(5))]
+    put_gap = store.put_recording_gap
+
+    def down(*_: Any) -> None:
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(store, "put_recording_gap", down)
+    with pytest.raises(RuntimeError):
+        save_read(store, ME, txs)
+    monkeypatch.setattr(store, "put_recording_gap", put_gap)
+    save_read(store, ME, txs)  # the same read again: counted more than once, so the gap starts earlier, never later
+    assert store.recording_gaps(ME) == [Gap(T0, day_end, None)]
+    assert store.explorer_txs(ME) == []

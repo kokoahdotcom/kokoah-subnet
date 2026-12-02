@@ -313,11 +313,12 @@ def compact_tx(tx: Mapping[str, Any]) -> dict[str, Any] | None:
             out["builder"] = {"b": b.get("b")}
         out["orders"] = [order(o) for o in _maps(action.get("orders"))]
     elif kind == "modify":
-        e = action.get("order")
-        out.update(oid=action.get("oid"), order=order(e) if isinstance(e, Mapping) else {})
+        out["oid"] = action.get("oid")
+        if isinstance(action.get("order"), Mapping):
+            out["order"] = order(action["order"])
     else:
         out["modifies"] = [
-            {"oid": m.get("oid"), "order": order(m["order"]) if isinstance(m.get("order"), Mapping) else {}}
+            {"oid": m.get("oid"), **({"order": order(m["order"])} if isinstance(m.get("order"), Mapping) else {})}
             for m in _maps(action.get("modifies"))
         ]
     return {"hash": str(tx["hash"]).lower(), "time": tx.get("time"), "user": tx.get("user"), "action": out}

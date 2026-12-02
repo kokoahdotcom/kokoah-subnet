@@ -67,20 +67,33 @@ def keep(store: Store, address: str, txs: Sequence[Mapping[str, Any]]) -> int:
     fresh = [c for c in (compact_tx(t) for t in txs) if c is not None and _time(c) > 0]
     known = store.known_tx_hashes(a, [c["hash"] for c in fresh])
     stored = []
+    days: dict[int, tuple[int, int | None, int | None]] = {}  # day: (count, capped from before, capped from now)
     for c in sorted((c for c in fresh if c["hash"] not in known), key=_time):
-        day = _time(c) // 86_400_000
-        if store.get_meta(f"rec_capped:{a}:{day}") is not None:
+        t = _time(c)
+        day = t // 86_400_000
+        if day not in days:
+            capped = store.get_meta(f"rec_capped:{a}:{day}")
+            was = int(capped) if capped is not None else None
+            days[day] = (int(store.get_meta(f"rec_count:{a}:{day}", "0") or 0), was, was)
+        count, was, cap = days[day]
+        if cap is not None:  # a capped day keeps nothing more (one listed late, before the gap, moves its start)
+            days[day] = (count, was, min(cap, t))
             continue
-        count = int(store.get_meta(f"rec_count:{a}:{day}", "0") or 0) + origin_count(c)
+        count += max(1, origin_count(c))
         if count > MAX_ORDERS_PER_DAY:
-            store.set_meta(f"rec_capped:{a}:{day}", str(_time(c)))
-            store.put_recording_gap(a, _time(c), (day + 1) * 86_400_000 - 1)
+            days[day] = (count, was, t)
+            continue
+        days[day] = (count, was, None)
+        stored.append(c)
+    # the counts first, then each new gap, then its mark: a write that fails leaves more counted, or a gap found again
+    for day, (count, was, cap) in sorted(days.items()):
+        store.set_meta(f"rec_count:{a}:{day}", str(count))
+        if cap is not None and cap != was:
+            store.put_recording_gap(a, cap, (day + 1) * 86_400_000 - 1)
             store.put_error(
                 None, None, a, "recorder", f"over {MAX_ORDERS_PER_DAY} orders on day {day}: a gap to its end"
             )
-            continue
-        store.set_meta(f"rec_count:{a}:{day}", str(count))
-        stored.append(c)
+            store.set_meta(f"rec_capped:{a}:{day}", str(cap))
     return store.put_explorer_txs(a, stored)
 
 
@@ -91,8 +104,9 @@ async def inspect_gaps(
     counts from when its answer came (and a margin), never from when the pass began."""
     a = address.lower()
     clock = time.time() if now is None else now
-    # those found before this read, and over: a gap found meanwhile, or one that runs to the end of the day, waits
-    gaps = store.uninspected_gaps(a, ended_by_ms=int(clock * 1000))
+    # those found before this read, and over by the margin (clocks differ): a gap found meanwhile, or one that runs to
+    # the end of the day, waits
+    gaps = store.uninspected_gaps(a, ended_by_ms=int(clock * 1000) - INSPECT_MARGIN_MS)
     if not gaps:
         return 0
     orders = await hl.post({"type": "frontendOpenOrders", "user": a}, attempts=attempts)

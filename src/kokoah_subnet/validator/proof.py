@@ -88,9 +88,8 @@ async def prove_history_fills(
         recorded = await asyncio.to_thread(store.explorer_txs, a)
         gaps += store.recording_gaps(a)
         index = await asyncio.to_thread(OrderIndex, recorded, builder, a, gaps)
-        known = {str(t.get("hash", "")).lower() for t in recorded}
         del recorded
-        return await _prove(hl, store, a, builder, fills, candidates, index, known, lookups, strict, notes)
+        return await _prove(hl, store, a, builder, fills, candidates, index, lookups, strict, notes)
 
 
 _SLOTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
@@ -111,7 +110,6 @@ async def _prove(
     fills: Sequence[Fill],
     candidates: list[Fill],
     index: OrderIndex,
-    known: set[str],
     lookups: Lookups,
     strict: bool,
     notes: list[str],
@@ -156,13 +154,12 @@ async def _prove(
                 orders[oid] = None
                 failed += 1
     # a taker fill not proven by the recording: its own transaction, read one by one (a recorded one adds nothing)
-    takers = sorted(
-        {
-            f.hash.lower()
-            for i, f in enumerate(candidates)
-            if i not in proven and f.crossed and f.hash and f.hash.lower() not in known and f.hash.lower() != ZERO_HASH
-        }
-    )
+    unproven = {
+        f.hash.lower()
+        for i, f in enumerate(candidates)
+        if i not in proven and f.crossed and f.hash and f.hash.lower() != ZERO_HASH
+    }
+    takers = sorted(unproven - store.known_tx_hashes(a, unproven))
     found: set[str] = set()
     for h in takers[:MAX_OWN_TX_LOOKUPS]:
         try:
