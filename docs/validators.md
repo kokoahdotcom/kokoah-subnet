@@ -225,9 +225,10 @@ All times are UTC.
    exchange's explorer (it lists the latest 300) every 1 to 5 minutes, faster the busier the account, and keeps its
    order transactions (`explorer_txs`), so a day's fills can be traced back to orders placed with Kokoah's builder.
    An account that made more transactions between two reads than the explorer lists leaves a gap
-   (`recording_gaps`, and an error in the log); for a week after it, that account's fills on this validator need a
-   stricter proof. A validator records from the moment it runs, so keep it running: a validator down for a while
-   during heavy trading may count less of a busy account's day than the others.
+   (`recording_gaps`, and an error in the log); the validator then reads the account's open orders, and the orders
+   that were open by then need a stricter proof. The recorder runs beside the loop and never holds up the weights,
+   and forgets what is older than 45 days. A validator records from the moment it runs, so keep it running: a
+   validator down for a while during heavy trading may count less of a busy account's day than the others.
 4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, and the two
    rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long

@@ -1808,7 +1808,7 @@ async def test_a_spec_7_2_day_is_scored_from_the_histories_and_the_recorded_orde
     missed = compare_file(store, DAY, parse_builder_csv(_csv(addr_a, addr_b)))
     assert list(missed) == [addr_b] and missed[addr_b][0] == 10 and missed[addr_b][1] == pytest.approx(50.0)
     rows = store.execute_sql("select address, message from errors where stage = 'file check'")
-    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not counted"}]
+    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not in the day's record"}]
     await hl.close()
 
 
@@ -1857,7 +1857,7 @@ async def test_the_recheck_compares_a_late_file_with_a_spec_7_2_days_fills(
     report = await step(cfg, store, hl, chain, wallet=WALLET, params=params, now=end + 7 * 3600)
     assert report["file_recheck"] == {"day": DAY, "changed": False}
     rows = store.execute_sql("select address, message from errors where stage = 'file check'")
-    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not counted"}]
+    assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not in the day's record"}]
     await hl.close()
 
 

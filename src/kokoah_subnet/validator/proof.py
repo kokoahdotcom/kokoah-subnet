@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from kokoah_subnet.mechanism.fills import Fill
-from kokoah_subnet.mechanism.proof import ASSETS, MAX_DEPTH, OrderIndex, OrderInfo, parse_order_status
+from kokoah_subnet.mechanism.proof import ASSETS, OrderIndex, OrderInfo, parse_order_status
 
 from .hyperliquid import HyperliquidInfo
 from .recorder import read_address
@@ -18,6 +18,9 @@ from .store import Store
 
 MAX_ORDER_LOOKUPS = 200  # orderStatus reads per address and day
 MAX_OWN_TX_LOOKUPS = 100  # taker transactions read one by one per address and day (each a cheap order can force)
+MAX_ROUNDS = 40  # evaluations per address and day (each round reads the orders the last one asked for)
+REACH_MS = 30 * 86_400_000  # the recorded transactions a proof reads: those of the 30 days before the scored day
+ZERO_HASH = "0x" + "0" * 64  # the hash of fills no transaction of the address made (the exchange's own)
 
 
 @dataclass
@@ -35,29 +38,31 @@ async def prove_history_fills(
     fills: Sequence[Fill],
     lookups: Lookups,
     now: float | None = None,
+    day_start_ms: int | None = None,
 ) -> tuple[list[Fill], list[Fill], list[str]]:
     """(kept, refused, notes): the fills that are not from the history alone are kept as they are; each history fill
-    is kept when proven, else refused. A failed read of the address's transactions raises (the caller waits for it
-    until the deadline)."""
+    is kept when proven, else refused. A failed read raises (the caller waits for it until the deadline)."""
     a = address.lower()
     await read_address(hl, store, a, now)
-    recorded = store.explorer_txs(a)
-    index = OrderIndex(recorded, builder, a, store.recording_gaps(a))
     candidates = [f for f in fills if f.source == "history"]
+    since = (day_start_ms if day_start_ms is not None else min((f.time_ms for f in candidates), default=0)) - REACH_MS
+    recorded = store.explorer_txs(a, since_ms=since)
+    index = OrderIndex(recorded, builder, a, store.recording_gaps(a))
     proven: set[int] = set()
     orders: dict[int, OrderInfo | None] = {}
     asked = 0
     capped = 0
     notes: list[str] = []
     open_ = list(range(len(candidates)))
-    for _ in range(2 * MAX_DEPTH + 2):
+    for _ in range(MAX_ROUNDS):
+        evaluation = index.evaluate(orders, lookups.coin_of)
         needs: set[int] = set()
         still: list[int] = []
         for i in open_:
-            r = index.resolve(candidates[i], orders, lookups.coin_of)
+            r = evaluation.resolve(candidates[i])
             if r is True:
                 proven.add(i)
-            elif isinstance(r, set):
+            elif r is not False:
                 needs |= r
                 still.append(i)
         open_ = still
@@ -78,16 +83,17 @@ async def prove_history_fills(
         {
             f.hash.lower()
             for i, f in enumerate(candidates)
-            if i not in proven and f.crossed and f.hash and f.hash.lower() not in known
+            if i not in proven and f.crossed and f.hash and f.hash.lower() not in known and f.hash.lower() != ZERO_HASH
         }
     )
     found: set[str] = set()
     for h in takers[:MAX_OWN_TX_LOOKUPS]:
-        tx = (await hl.explorer({"type": "txDetails", "hash": h})).get("tx") or {}
+        body = await hl.explorer({"type": "txDetails", "hash": h})
+        tx = body.get("tx") if isinstance(body, Mapping) else None
         if isinstance(tx, Mapping) and h in OrderIndex([{**tx, "hash": h}], builder, a).builder_hashes:
             found.add(h)
             store.put_explorer_txs(a, [{**tx, "hash": h}], source="lookup")
-    proven |= {i for i, f in enumerate(candidates) if f.hash and f.hash.lower() in found}
+    proven |= {i for i, f in enumerate(candidates) if f.crossed and f.hash and f.hash.lower() in found}
     if capped:
         notes.append(f"{capped} orders beyond the daily orderStatus cap")
     if len(takers) > MAX_OWN_TX_LOOKUPS:

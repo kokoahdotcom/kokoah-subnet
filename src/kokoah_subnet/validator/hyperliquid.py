@@ -34,6 +34,7 @@ WEIGHTS: dict[str, int] = {
     "candleSnapshot": 20,
     "portfolio": 20,
     "orderStatus": 2,
+    "frontendOpenOrders": 20,
     "meta": 20,
     "spotMeta": 20,
     "perpDexs": 20,

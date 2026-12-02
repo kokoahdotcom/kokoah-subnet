@@ -7,30 +7,33 @@ An order reaches a fill in one of three ways, and each is traced back to the tra
   transaction's hash;
 - **its client order id**: the order was placed with that id, or an edit (`modify`) gave the id to an order it
   changed. An edit names no builder (the exchange keeps the edited order's), so it is traced to the order it edits;
-- **its order id alone** (no client order id): the exchange's `orderStatus` gives the order's own time, coin, side,
-  price and size, which name the one order of the transaction placed at that millisecond.
+- **its order** (`orderStatus` of the fill's order id): the order's own time, client order id, or coin, side, price
+  and size name the one recorded order transaction of that millisecond that placed (or last edited) it.
 
-A fill counts only when every way its client order id came about, up to the fill, traces back to orders placed with
-the scored builder: an id also used by an order without it proves nothing. Where the recording has a gap (more
-transactions between two reads than the explorer lists), an order could have been placed unseen, so in the week after
-the gap a fill needs more: its own taker transaction, or its own order (`orderStatus`) placed outside every gap by the
-recorded transaction of that millisecond, with the scored builder (an edited order is not proven there).
+A client order id proves a fill only when every recorded way an order got that id, up to the fill, traces back to
+orders placed with the scored builder: an id also used by an order without it proves nothing. Where the recording has
+a gap (more transactions between two reads than the explorer lists, or the time before an address's recording
+began), orders could have been placed unseen: the address's open orders are read once the gap is found, and the
+client order ids of every one placed before the gap's end prove nothing on their own from then on; the fills before
+that read, and the fills of those ids, count only by their own taker transaction or by their own order.
 
-Pure: `OrderIndex.resolve` asks for the order ids it needs (`orderStatus`) and the coin of each asset index instead
-of reading them; `validator/proof.py` reads them and asks again.
+Every verdict is reached in one pass over the recorded orders, oldest first (an edit always follows the order it
+edits), so its cost grows with the recording and not with how the edits chain. Pure: an `Evaluation` asks for the
+order ids it needs (`orderStatus`) and for the coin of each asset index instead of reading them;
+`validator/proof.py` reads them and evaluates again.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .fills import Fill
 
-GAP_REACH_MS = 7 * 86_400_000  # after a recording gap, how long only a fill's own transaction proves it
 ASSETS = -1  # in a resolution's needs: the coin of each asset index is needed (`coin_of`)
-MAX_DEPTH = 12  # edits traced back, at most (each edit names the order it changed)
+KINDS = ("order", "modify", "batchModify")  # the transactions that place or change orders
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,10 @@ def parse_order_status(oid: int, body: Any) -> OrderInfo | None:
     """An `orderStatus` answer as an `OrderInfo`; None for an order the exchange does not know for the address."""
     if not isinstance(body, Mapping) or body.get("status") != "order":
         return None
-    order = (body.get("order") or {}).get("order") or {}
+    outer = body.get("order")
+    order = outer.get("order") if isinstance(outer, Mapping) else None
+    if not isinstance(order, Mapping):
+        return None
     try:
         cloid = order.get("cloid")
         return OrderInfo(
@@ -67,6 +73,18 @@ def parse_order_status(oid: int, body: Any) -> OrderInfo | None:
 
 
 @dataclass(frozen=True)
+class Gap:
+    """A span of an address's recording that may hold transactions nobody read: [`start`, `end`], `end` being the
+    oldest transaction of the read that found it. `inspected` is when the address's open orders were read after it
+    (None: not yet), and `cloids` the client order ids of those placed by `end`."""
+
+    start: int
+    end: int
+    inspected: int | None
+    cloids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Origin:
     """One way an order came about: placed (`ref` None) or made by an edit of the order `ref` names (its order id, or
     its client order id)."""
@@ -79,6 +97,190 @@ class Origin:
     sz: float | None
     cloid: str | None
     ref: int | str | None = None
+
+
+Resolution = bool | frozenset[int]  # True proven, False not, or the order ids (and ASSETS) needed first
+
+
+class OrderIndex:
+    """An address's recorded transactions and recording gaps, indexed for an `Evaluation`."""
+
+    def __init__(
+        self, transactions: Iterable[Mapping[str, Any]], builder: str, user: str, gaps: Iterable[Gap] = ()
+    ) -> None:
+        b, me = builder.lower(), user.lower()
+        self.builder_hashes: set[str] = set()
+        found: list[tuple[int, int, Origin]] = []
+        for seq, tx in enumerate(transactions):
+            for origin in _origins(tx, b, me, self.builder_hashes):
+                found.append((origin.time_ms, seq, origin))
+        found.sort(key=lambda x: (x[0], x[1]))
+        self.origins: list[Origin] = [o for _, _, o in found]
+        self.cloid_times: dict[str, list[int]] = {}
+        self.by_time: dict[int, list[int]] = {}
+        for i, o in enumerate(self.origins):
+            if o.cloid:
+                self.cloid_times.setdefault(o.cloid, []).append(o.time_ms)
+            self.by_time.setdefault(o.time_ms, []).append(i)
+        self.gaps = sorted(gaps, key=lambda g: (g.start, g.end))
+        self.tainted: frozenset[str] = frozenset().union(*(g.cloids for g in self.gaps))
+
+    def blind(self, time_ms: int) -> bool:
+        """Whether `time_ms` falls between a gap's start and the read of open orders after it (or after a gap whose
+        open orders were never read)."""
+        return any(g.start <= time_ms and (g.inspected is None or time_ms <= g.inspected) for g in self.gaps)
+
+    def in_gap(self, time_ms: int) -> bool:
+        return any(g.start <= time_ms <= g.end for g in self.gaps)
+
+    def evaluate(self, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None) -> Evaluation:
+        """Every recorded order's verdict, given the `orderStatus` answers read so far (`orders`; None: unknown to
+        the exchange) and the coin of each asset index (`coin_of`; None: not read yet)."""
+        return Evaluation(self, orders, coin_of)
+
+
+class Evaluation:
+    """The verdict of every recorded origin, reached oldest first: each depends only on older ones."""
+
+    def __init__(
+        self, index: OrderIndex, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None
+    ) -> None:
+        self.ix, self.orders, self.coin_of = index, orders, coin_of
+        self.verdicts: list[Resolution] = []
+        self.cum: dict[str, list[Resolution]] = {}  # per client order id: its origins' verdicts combined, oldest first
+        for o in index.origins:
+            v = self._origin(o)
+            self.verdicts.append(v)
+            if o.cloid:
+                c = self.cum.setdefault(o.cloid, [])
+                c.append(v if not c else _combine((c[-1], v)))
+
+    def resolve(self, f: Fill) -> Resolution:
+        """Whether `f` came from an order placed with the builder (or what must be read first)."""
+        if f.crossed and f.hash and f.hash.lower() in self.ix.builder_hashes:
+            return True
+        if f.cloid:
+            r = self._unanchored(f.cloid.lower(), f.time_ms)
+            if r is not False:
+                return r
+        return False if f.oid is None else self._ref_order(f.oid, f.time_ms)
+
+    def _origin(self, o: Origin) -> Resolution:
+        if o.ref is None:
+            return o.builder
+        before = o.time_ms - 1  # the edited order existed before the edit
+        if isinstance(o.ref, str):
+            return self._unanchored(o.ref, before)
+        return self._ref_order(o.ref, before)
+
+    def _cloid(self, cloid: str, until: int) -> Resolution:
+        """Every recorded way an order got `cloid` up to `until` traces back to the builder."""
+        k = bisect_right(self.ix.cloid_times.get(cloid, []), until)
+        return False if k == 0 else self.cum[cloid][k - 1]
+
+    def _unanchored(self, cloid: str, until: int) -> Resolution:
+        """`cloid` alone, where no gap can hide another order with it."""
+        if cloid in self.ix.tainted or self.ix.blind(until):
+            return False
+        return self._cloid(cloid, until)
+
+    def _ref_order(self, oid: int, until: int) -> Resolution:
+        if oid not in self.orders:
+            return frozenset({oid})
+        info = self.orders[oid]
+        return False if info is None else self._order(info, until)
+
+    def _order(self, info: OrderInfo, until: int) -> Resolution:
+        """The order the exchange describes: the recorded transaction of its own millisecond that placed (or last
+        edited) it, or with none there (a triggered order's time is its trigger's) its client order id alone."""
+        if info.time_ms > until:
+            return False
+        here = self.ix.by_time.get(info.time_ms, [])
+        if here and not self.ix.in_gap(info.time_ms):
+            origins = self.ix.origins
+            if info.cloid:
+                anchors = [j for j in here if origins[j].cloid == info.cloid]
+            elif self.coin_of is None:
+                return frozenset({ASSETS})
+            else:
+                anchors = [j for j in here if _same(origins[j], info, self.coin_of)]
+            if anchors:
+                return _combine(self.verdicts[j] for j in anchors)
+        return self._unanchored(info.cloid, until) if info.cloid else False
+
+
+def _combine(results: Iterable[Resolution]) -> Resolution:
+    need: set[int] = set()
+    for r in results:
+        if r is False:
+            return False
+        if r is not True:
+            need |= r
+    return frozenset(need) if need else True
+
+
+def _same(o: Origin, info: OrderInfo, coin_of: Mapping[int, str]) -> bool:
+    return (
+        o.cloid is None
+        and o.asset is not None
+        and coin_of.get(o.asset) == info.coin
+        and o.is_buy == info.is_buy
+        and o.px == info.limit_px
+        and o.sz == info.orig_sz
+    )
+
+
+def _origins(tx: Mapping[str, Any], builder: str, user: str, builder_hashes: set[str]) -> list[Origin]:
+    """The orders a recorded transaction placed or changed; none for a failed one, another signer's or a malformed
+    one."""
+    if not isinstance(tx, Mapping) or tx.get("error") or str(tx.get("user", "")).lower() != user:
+        return []
+    action = tx.get("action")
+    if not isinstance(action, Mapping):
+        return []
+    try:
+        t = int(tx.get("time", 0))
+    except (TypeError, ValueError):
+        return []
+    kind = action.get("type")
+    out: list[Origin] = []
+    if kind == "order":
+        b = action.get("builder")
+        ours = isinstance(b, Mapping) and str(b.get("b", "")).lower() == builder
+        if ours and tx.get("hash"):
+            builder_hashes.add(str(tx["hash"]).lower())
+        for o in _maps(action.get("orders")):
+            out.append(Origin(t, ours, _asset(o), _buy(o), _num(o.get("p")), _num(o.get("s")), _cloid(o)))
+    elif kind in ("modify", "batchModify"):
+        for m in _maps(action.get("modifies")) if kind == "batchModify" else [action]:
+            e = m.get("order")
+            ref = _ref(m.get("oid"))
+            if ref is not None and isinstance(e, Mapping):
+                out.append(Origin(t, False, _asset(e), _buy(e), _num(e.get("p")), _num(e.get("s")), _cloid(e), ref))
+    return out
+
+
+def open_order_cloids(orders: Any, until_ms: int) -> frozenset[str]:
+    """The client order ids of the open orders (`frontendOpenOrders`) placed by `until_ms`, the take-profit and
+    stop-loss orders attached to them included."""
+    out: set[str] = set()
+    stack = _maps(orders)
+    while stack:
+        o = stack.pop()
+        inner = o.get("order")
+        order: Mapping[str, Any] = inner if isinstance(inner, Mapping) else o
+        try:
+            t = int(order.get("timestamp", 0))
+        except (TypeError, ValueError):
+            t = 0
+        if t <= until_ms and order.get("cloid"):
+            out.add(str(order["cloid"]).lower())
+        stack.extend(_maps(order.get("children")))
+    return frozenset(out)
+
+
+def _maps(v: Any) -> list[Mapping[str, Any]]:
+    return [m for m in v if isinstance(m, Mapping)] if isinstance(v, list) else []
 
 
 def _num(v: Any) -> float | None:
@@ -97,167 +299,6 @@ def _ref(v: Any) -> int | str | None:
     if text.startswith("0x"):
         return text
     return int(text) if text.isdigit() else None
-
-
-Resolution = bool | set[int]  # True proven, False not, or the order ids (and ASSETS) needed first
-
-
-class OrderIndex:
-    """An address's recorded transactions, indexed for `resolve`."""
-
-    def __init__(
-        self,
-        transactions: Iterable[Mapping[str, Any]],
-        builder: str,
-        user: str,
-        gaps: Iterable[tuple[int, int]] = (),
-    ) -> None:
-        b, me = builder.lower(), user.lower()
-        self.builder_hashes: set[str] = set()
-        self.by_cloid: dict[str, list[Origin]] = {}
-        self.by_time: dict[int, list[Origin]] = {}
-        self.gaps = sorted((int(a), int(z)) for a, z in gaps)
-        for tx in transactions:
-            if tx.get("error") or str(tx.get("user", "")).lower() != me:
-                continue  # a failed transaction placed nothing; another signer's is not the address's own
-            action = tx.get("action") or {}
-            kind = action.get("type")
-            t = int(tx.get("time", 0))
-            if kind == "order":
-                ours = str((action.get("builder") or {}).get("b", "")).lower() == b
-                if ours:
-                    self.builder_hashes.add(str(tx.get("hash", "")).lower())
-                for o in action.get("orders") or []:
-                    self._add(Origin(t, ours, _asset(o), _buy(o), _num(o.get("p")), _num(o.get("s")), _cloid(o)))
-            elif kind in ("modify", "batchModify"):
-                for m in action.get("modifies") or [action]:
-                    o = m.get("order") or {}
-                    ref = _ref(m.get("oid"))
-                    if ref is not None:
-                        self._add(
-                            Origin(t, False, _asset(o), _buy(o), _num(o.get("p")), _num(o.get("s")), _cloid(o), ref)
-                        )
-
-    def _add(self, o: Origin) -> None:
-        if o.cloid:
-            self.by_cloid.setdefault(o.cloid, []).append(o)
-        self.by_time.setdefault(o.time_ms, []).append(o)
-
-    def gapped(self, time_ms: int) -> bool:
-        """Whether a recording gap fell in the week before `time_ms` (or at it)."""
-        return any(start <= time_ms and end > time_ms - GAP_REACH_MS for start, end in self.gaps)
-
-    def in_gap(self, time_ms: int) -> bool:
-        """Whether `time_ms` falls in a recording gap (its ends included: a millisecond may hold more transactions)."""
-        return any(start <= time_ms <= end for start, end in self.gaps)
-
-    def _own_order(
-        self, f: Fill, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None
-    ) -> Resolution:
-        """After a gap: the fill's own order, placed outside every gap by a recorded order transaction of that
-        millisecond with the scored builder (its client order id, or with none its coin, side, price and size)."""
-        if f.oid is None:
-            return False
-        if f.oid not in orders:
-            return {f.oid}
-        info = orders[f.oid]
-        if info is None or self.in_gap(info.time_ms) or info.time_ms > f.time_ms:
-            return False
-        here = self.by_time.get(info.time_ms, [])
-        if info.cloid:
-            matches = [o for o in here if o.cloid == info.cloid]
-        elif coin_of is None:
-            return {ASSETS} if here else False
-        else:
-            matches = [o for o in here if self._same(o, info, coin_of)]
-        return bool(matches) and all(o.ref is None and o.builder for o in matches)
-
-    @staticmethod
-    def _same(o: Origin, info: OrderInfo, coin_of: Mapping[int, str]) -> bool:
-        return (
-            o.asset is not None
-            and coin_of.get(o.asset) == info.coin
-            and o.is_buy == info.is_buy
-            and o.px == info.limit_px
-            and o.sz == info.orig_sz
-        )
-
-    def resolve(self, f: Fill, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None) -> Resolution:
-        """Whether `f` came from an order placed with the builder. `orders` holds the `orderStatus` answers read so
-        far (None: unknown to the exchange), `coin_of` the coin of each asset index (None: not read yet)."""
-        if f.crossed and f.hash and f.hash.lower() in self.builder_hashes:
-            return True
-        if self.gapped(f.time_ms):
-            return self._own_order(f, orders, coin_of)
-        if f.cloid:
-            return self._cloid(f.cloid.lower(), f.time_ms, orders, coin_of, 0)
-        if f.oid is None:
-            return False
-        if f.oid not in orders:
-            return {f.oid}
-        info = orders[f.oid]
-        return False if info is None else self._order(info, f.time_ms, orders, coin_of, 0)
-
-    def _cloid(
-        self,
-        cloid: str,
-        until: int,
-        orders: Mapping[int, OrderInfo | None],
-        coin_of: Mapping[int, str] | None,
-        depth: int,
-    ) -> Resolution:
-        """Every way an order got `cloid` up to `until` traces back to the builder."""
-        origins = [o for o in self.by_cloid.get(cloid, ()) if o.time_ms <= until]
-        if not origins or depth > MAX_DEPTH:
-            return False
-        return _all(self._origin(o, orders, coin_of, depth) for o in origins)
-
-    def _origin(
-        self, o: Origin, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None, depth: int
-    ) -> Resolution:
-        if o.ref is None:
-            return o.builder
-        before = o.time_ms - 1  # the edited order existed before the edit
-        if isinstance(o.ref, str):
-            return self._cloid(o.ref, before, orders, coin_of, depth + 1)
-        if o.ref not in orders:
-            return {o.ref}
-        info = orders[o.ref]
-        return False if info is None else self._order(info, before, orders, coin_of, depth + 1)
-
-    def _order(
-        self,
-        info: OrderInfo,
-        until: int,
-        orders: Mapping[int, OrderInfo | None],
-        coin_of: Mapping[int, str] | None,
-        depth: int,
-    ) -> Resolution:
-        if info.cloid:
-            return self._cloid(info.cloid, until, orders, coin_of, depth)
-        if depth > MAX_DEPTH or info.time_ms > until:
-            return False
-        # no client order id: the order of the transaction at the order's own millisecond with its coin, side, price
-        # and size
-        here = self.by_time.get(info.time_ms, [])
-        if not here:
-            return False
-        if coin_of is None:
-            return {ASSETS}
-        matches = [o for o in here if self._same(o, info, coin_of)]
-        if not matches:
-            return False
-        return _all(self._origin(o, orders, coin_of, depth) for o in matches)
-
-
-def _all(results: Iterable[Resolution]) -> Resolution:
-    need: set[int] = set()
-    for r in results:
-        if r is False:
-            return False
-        if isinstance(r, set):
-            need |= r
-    return need or True
 
 
 def _asset(o: Mapping[str, Any]) -> int | None:

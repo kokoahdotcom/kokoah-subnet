@@ -854,7 +854,9 @@ async def collect_and_score(
             # spec 7.2: each candidate's order traced back to one the address signed with Kokoah's builder, from its
             # transactions recorded through the day (validator/recorder.py)
             try:
-                merged, refused, notes = await prove_history_fills(hl, store, address, builder, merged, lookups, clock)
+                merged, refused, notes = await prove_history_fills(
+                    hl, store, address, builder, merged, lookups, clock, start_ms
+                )
             except Exception as exc:
                 store.put_error(day, hk, address, "builder", f"orders unavailable: {exc}")
                 if not past_deadline:

@@ -7,6 +7,7 @@ keep the weights set.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -18,6 +19,7 @@ from typing import Any
 from sqlalchemy.engine import make_url
 
 from kokoah_subnet import __version__
+from kokoah_subnet.binding import read_bindings
 from kokoah_subnet.chain import NETWORKS
 from kokoah_subnet.mechanism import DEFAULT, SPEC_VERSION, Params
 from kokoah_subnet.mechanism.fills import Fill, parse_builder_csv
@@ -26,7 +28,7 @@ from .builder_feed import NotPublished, decompress, download, sha256
 from .chain import BLOCK_SECONDS, set_weights, snapshot, subnet_counters, weights_by_uid, weights_rate_limit
 from .collect import ValidatorConfig, collect_and_score
 from .hyperliquid import HyperliquidInfo
-from .recorder import record_step
+from .recorder import MIN_INTERVAL_S, record_step
 from .store import Store
 
 log = logging.getLogger("kokoah_subnet.validator")
@@ -186,7 +188,9 @@ def compare_file(store: Store, day: str, file_fills: list[Fill]) -> dict[str, tu
         n, fee = missed.get(f.user, (0, 0.0))
         missed[f.user] = (n + 1, fee + f.builder_fee)
     for address, (n, fee) in sorted(missed.items()):
-        store.put_error(day, None, address, "file check", f"{n} builder file fills (${fee:.2f} in fees) not counted")
+        store.put_error(
+            day, None, address, "file check", f"{n} builder file fills (${fee:.2f} in fees) not in the day's record"
+        )
     return missed
 
 
@@ -409,10 +413,30 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
             raise
 
     scorer = BackgroundScoring(scoring_pass)
+
+    recording: dict[str, Any] = {}  # the recorder's last report, and the loop's chain connection it reads bindings on
+
+    async def published() -> list[Any]:
+        if recording.get("client") is None:
+            raise RuntimeError("no chain connection yet")
+        return list(await read_bindings(recording["client"], cfg.netuid))
+
+    async def record_forever() -> None:
+        # every bound address's orders, through the day (spec 7.2): beside the loop, so a slow explorer never holds
+        # up the weights
+        while True:
+            try:
+                recording["last"] = await record_step(store, hl, published)
+            except Exception as exc:  # noqa: BLE001 - a recorder pass never stops the validator
+                log.warning("recorder pass failed: %s", exc)
+            await asyncio.sleep(max(1, min(cfg.poll_s, MIN_INTERVAL_S)))
+
+    recorder_task = None if once else asyncio.create_task(record_forever())
     try:
         while True:
             try:
                 async with bt.Subtensor(cfg.network) as client:
+                    recording["client"] = client
                     if not started:
                         store.start_run(
                             network=cfg.network,
@@ -436,10 +460,7 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                                 cfg, store, client, wallet, scoring_target(cfg, store, day=day)[0], params=params
                             )
                         )
-                        try:  # every bound address's orders, through the day (spec 7.2)
-                            report["recorded"] = await record_step(store, hl, client, cfg.netuid)
-                        except Exception as exc:  # noqa: BLE001 - a recorder pass never stops the validator
-                            log.warning("recorder pass failed: %s", exc)
+                        report["recorded"] = recording.pop("last", None)
                         log.info("step: %s", json.dumps(report, default=str))
                         await asyncio.sleep(cfg.poll_s)
             except Exception as exc:
@@ -451,6 +472,10 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                 store.put_error(None, None, None, "loop", str(exc))
                 await asyncio.sleep(cfg.poll_s)
     finally:
+        if recorder_task is not None:
+            recorder_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await recorder_task
         await scorer.close()
         await hl.close()
         store.close()

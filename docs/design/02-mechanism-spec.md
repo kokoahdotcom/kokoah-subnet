@@ -125,12 +125,17 @@ builder:
 - **a fill without one**: its order (`orderStatus` of the fill's order id) was placed by the recorded order
   transaction of that millisecond with the same coin, side, price and size, with the builder.
 
-`orderStatus` is read for at most 200 orders a day per address, in order-id order; edits are traced at most 12 deep.
-Where the recording has a gap (a full list whose oldest transaction is newer than the newest one read before, as
-after a validator was down while an address traded fast), an order could have been placed unseen: in the week after
-the gap, a fill counts only by its own taker transaction, or by its own order, placed outside every gap by a recorded
-Kokoah order of that millisecond (not an edit). TWAP fills (their orders are the exchange's slices, never the
-address's own transactions) are not proven and do not count; no miner has used one. The file is still fetched after
+A client order id that fails this (an id also used by another order) gets a second chance from the fill's own
+order: the transaction of its millisecond (`orderStatus`) must be a Kokoah placement of it, or an edit traced back the
+same way. `orderStatus` is read for at most 200 orders a day per address, in order-id order; a proof reads the
+transactions recorded in the 30 days before the day (kept for 45). Where the recording has a gap (a full list whose
+oldest transaction is newer than everything read before, as after a validator was down while an address traded fast,
+and the time before an address's first read), an order could have been placed unseen: the address's open orders
+(`frontendOpenOrders`) are read at once, and from then on the client order ids of every open order placed by the gap's
+end prove nothing alone, nor does any id for a fill between the gap and that read; such fills count only by their own
+taker transaction or by their own order. TWAP fills (their orders are the exchange's slices, never the address's own
+transactions) are not proven and do not count; no miner has used one. Each validator records on its own, so a
+validator that was down while an address traded fast may count less of it than the others. The file is still fetched after
 06:00 UTC (for the day and the two before it): its hash is recorded, and every fill it lists for a bound address
 that the day did not count is recorded as an error for the operator to look into; the scored day stands.
 
