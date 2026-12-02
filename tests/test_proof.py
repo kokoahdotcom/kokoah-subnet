@@ -136,6 +136,24 @@ def test_after_a_recording_gap_only_a_fills_own_transaction_proves_it() -> None:
     assert later.resolve(_fill(T0 + 10, C1), {}, None) is True  # a gap after the fill does not reach back
 
 
+def test_after_a_gap_a_fills_own_order_placed_outside_it_proves_it() -> None:
+    txs = [_order(T0, "0x01", C1), _order(T0 + 5, "0x02"), _order(T0 + 9, "0x03", C2, builder=None)]
+    txs.append(_modify(T0 + 20, "0x04", C1, C3))
+    index = OrderIndex(txs, BUILDER, ME, gaps=[(T0 - 1000, T0 - 500)])
+    fill = _fill(T0 + 100, C1, oid=5)
+    assert index.resolve(fill, {}, None) == {5}
+    assert index.resolve(fill, {5: _info(5, T0, C1)}, None) is True  # placed by the recorded Kokoah order at T0
+    assert index.resolve(fill, {5: _info(5, T0 - 700, C1)}, None) is False  # placed in the gap
+    assert index.resolve(fill, {5: _info(5, T0 + 1, C1)}, None) is False  # no recorded order at its millisecond
+    assert index.resolve(fill, {5: None}, None) is False
+    assert index.resolve(_fill(T0 + 100, C2, oid=6), {6: _info(6, T0 + 9, C2)}, None) is False  # not Kokoah's
+    assert index.resolve(_fill(T0 + 100, C3, oid=7), {7: _info(7, T0 + 20, C3)}, None) is False  # an edit
+    bare = _fill(T0 + 100, oid=8)  # no client order id: matched on coin, side, price and size
+    assert index.resolve(bare, {8: _info(8, T0 + 5)}, None) == {ASSETS}
+    assert index.resolve(bare, {8: _info(8, T0 + 5)}, {0: "BTC"}) is True
+    assert index.resolve(bare, {8: _info(8, T0 + 5, sz=3.0)}, {0: "BTC"}) is False
+
+
 def test_order_status_answers() -> None:
     body = {
         "status": "order",

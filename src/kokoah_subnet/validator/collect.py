@@ -369,7 +369,8 @@ async def collect_and_score(
     previous = {n["uid"]: n for n in store.latest_neurons(before_day=day)}
     store.put_neurons(day, snap.block, [n.as_row() for n in snap.neurons])
     committed = await read_file_commitment(client, cfg.netuid, snap.owner_hotkey)
-    hash_matches: bool | None = None if committed is None or committed[0] != day or proof_day else committed[1] == digest
+    unmatched = committed is None or committed[0] != day or proof_day  # from spec 7.2 no file is read
+    hash_matches: bool | None = None if unmatched or committed is None else committed[1] == digest
     if hash_matches is False:
         log.warning("builder file hash for %s differs from the operator's commitment", day)
 

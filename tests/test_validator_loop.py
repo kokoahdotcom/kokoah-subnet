@@ -1806,7 +1806,7 @@ async def test_a_spec_7_2_day_is_scored_from_the_histories_and_the_recorded_orde
     assert store.execute_sql(f"select message from errors where stage = 'builder' and day = '{DAY}'") == []
     assert TX_LOOKUPS == []  # the recording held every order
     missed = compare_file(store, DAY, parse_builder_csv(_csv(addr_a, addr_b)))
-    assert missed == {addr_b: (10, pytest.approx(50.0))}
+    assert list(missed) == [addr_b] and missed[addr_b][0] == 10 and missed[addr_b][1] == pytest.approx(50.0)
     rows = store.execute_sql("select address, message from errors where stage = 'file check'")
     assert rows == [{"address": addr_b, "message": "10 builder file fills ($50.00 in fees) not counted"}]
     await hl.close()
@@ -1847,7 +1847,7 @@ async def test_the_recheck_compares_a_late_file_with_a_spec_7_2_days_fills(
     end = DAY_MS / 1000 + 86_400
     await step(cfg, store, hl, chain, wallet=WALLET, params=params, now=end + 3600)  # scored at 01:00, no re-check
     assert store.execute_sql("select count(*) as n from errors where stage = 'file check'") == [{"n": 0}]
-    file = lz4.frame.compress(_csv(addr_a, addr_b).encode())
+    file: bytes = lz4.frame.compress(_csv(addr_a, addr_b).encode())
 
     async def published(builder: str, day: str, base_url: str) -> bytes:
         assert day == DAY  # the days before were never scored here

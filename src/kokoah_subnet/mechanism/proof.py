@@ -12,8 +12,9 @@ An order reaches a fill in one of three ways, and each is traced back to the tra
 
 A fill counts only when every way its client order id came about, up to the fill, traces back to orders placed with
 the scored builder: an id also used by an order without it proves nothing. Where the recording has a gap (more
-transactions between two reads than the explorer lists), an order could have been placed unseen, so only a fill's own
-taker transaction proves it in the week after the gap.
+transactions between two reads than the explorer lists), an order could have been placed unseen, so in the week after
+the gap a fill needs more: its own taker transaction, or its own order (`orderStatus`) placed outside every gap by the
+recorded transaction of that millisecond, with the scored builder (an edited order is not proven there).
 
 Pure: `OrderIndex.resolve` asks for the order ids it needs (`orderStatus`) and the coin of each asset index instead
 of reading them; `validator/proof.py` reads them and asks again.
@@ -146,13 +147,48 @@ class OrderIndex:
         """Whether a recording gap fell in the week before `time_ms` (or at it)."""
         return any(start <= time_ms and end > time_ms - GAP_REACH_MS for start, end in self.gaps)
 
+    def in_gap(self, time_ms: int) -> bool:
+        """Whether `time_ms` falls in a recording gap (its ends included: a millisecond may hold more transactions)."""
+        return any(start <= time_ms <= end for start, end in self.gaps)
+
+    def _own_order(
+        self, f: Fill, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None
+    ) -> Resolution:
+        """After a gap: the fill's own order, placed outside every gap by a recorded order transaction of that
+        millisecond with the scored builder (its client order id, or with none its coin, side, price and size)."""
+        if f.oid is None:
+            return False
+        if f.oid not in orders:
+            return {f.oid}
+        info = orders[f.oid]
+        if info is None or self.in_gap(info.time_ms) or info.time_ms > f.time_ms:
+            return False
+        here = self.by_time.get(info.time_ms, [])
+        if info.cloid:
+            matches = [o for o in here if o.cloid == info.cloid]
+        elif coin_of is None:
+            return {ASSETS} if here else False
+        else:
+            matches = [o for o in here if self._same(o, info, coin_of)]
+        return bool(matches) and all(o.ref is None and o.builder for o in matches)
+
+    @staticmethod
+    def _same(o: Origin, info: OrderInfo, coin_of: Mapping[int, str]) -> bool:
+        return (
+            o.asset is not None
+            and coin_of.get(o.asset) == info.coin
+            and o.is_buy == info.is_buy
+            and o.px == info.limit_px
+            and o.sz == info.orig_sz
+        )
+
     def resolve(self, f: Fill, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None) -> Resolution:
         """Whether `f` came from an order placed with the builder. `orders` holds the `orderStatus` answers read so
         far (None: unknown to the exchange), `coin_of` the coin of each asset index (None: not read yet)."""
         if f.crossed and f.hash and f.hash.lower() in self.builder_hashes:
             return True
         if self.gapped(f.time_ms):
-            return False
+            return self._own_order(f, orders, coin_of)
         if f.cloid:
             return self._cloid(f.cloid.lower(), f.time_ms, orders, coin_of, 0)
         if f.oid is None:
@@ -208,15 +244,7 @@ class OrderIndex:
             return False
         if coin_of is None:
             return {ASSETS}
-        matches = [
-            o
-            for o in here
-            if o.asset is not None
-            and coin_of.get(o.asset) == info.coin
-            and o.is_buy == info.is_buy
-            and o.px == info.limit_px
-            and o.sz == info.orig_sz
-        ]
+        matches = [o for o in here if self._same(o, info, coin_of)]
         if not matches:
             return False
         return _all(self._origin(o, orders, coin_of, depth) for o in matches)
