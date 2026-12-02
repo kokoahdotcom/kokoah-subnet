@@ -1142,15 +1142,32 @@ class Store:
                 )
         return n
 
-    def uninspected_gaps(self, address: str) -> list[int]:
-        """The ids of the address's gaps whose open orders were not read yet."""
+    def uninspected_gaps(self, address: str, ended_by_ms: int | None = None) -> list[int]:
+        """The ids of the address's gaps whose open orders were not read yet (those over by `ended_by_ms`, if given)."""
+        q = select(S.recording_gaps.c.id).where(
+            S.recording_gaps.c.address == address.lower(), S.recording_gaps.c.inspected_ms.is_(None)
+        )
+        if ended_by_ms is not None:
+            q = q.where(S.recording_gaps.c.to_ms <= int(ended_by_ms))
         with self._engine.connect() as c:
-            rows = c.execute(
-                select(S.recording_gaps.c.id)
-                .where(S.recording_gaps.c.address == address.lower(), S.recording_gaps.c.inspected_ms.is_(None))
-                .order_by(S.recording_gaps.c.id)
-            ).all()
+            rows = c.execute(q.order_by(S.recording_gaps.c.id)).all()
         return [int(r[0]) for r in rows]
+
+    def known_tx_hashes(self, address: str, hashes: Iterable[str]) -> set[str]:
+        """Which of `hashes` the address's recording holds."""
+        wanted = sorted({str(h).lower() for h in hashes})
+        out: set[str] = set()
+        with self._engine.connect() as c:
+            for i in range(0, len(wanted), 500):
+                out |= {
+                    str(h)
+                    for (h,) in c.execute(
+                        select(S.explorer_txs.c.hash).where(
+                            S.explorer_txs.c.address == address.lower(), S.explorer_txs.c.hash.in_(wanted[i : i + 500])
+                        )
+                    )
+                }
+        return out
 
     def prune_recording(self, before_ms: int, builder: str | None = None) -> int:
         """Forget recorded transactions older than `before_ms`; returns how many. Forgetting is a gap from the start:

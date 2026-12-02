@@ -223,9 +223,11 @@ All times are UTC.
    signature is checked; every unlink seen is kept).
    **The recorder** (all day, from spec 7.2): the validator reads every linked account's latest transactions on the
    exchange's explorer (it lists the latest 300) every 1 to 5 minutes, faster the busier the account, and keeps its
-   order transactions (`explorer_txs`), so a day's fills can be traced back to orders placed with Kokoah's builder.
+   order transactions (`explorer_txs`: only what the proof reads of each, up to 30,000 orders per account and UTC
+   day), so a day's fills can be traced back to orders placed with Kokoah's builder.
    An account that made more transactions between two reads than the explorer lists leaves a gap
-   (`recording_gaps`, and an error in the log); the validator then reads the account's open orders, and the orders
+   (`recording_gaps`, and an error in the log), and so does an account past the daily 30,000 for the rest of that
+   day; the validator then reads the account's open orders, and the orders
    that were open by then need a stricter proof. The recorder runs beside the loop and never holds up the weights,
    and forgets what is older than 45 days. A validator records from the moment it runs, so keep it running: a
    validator down for a while during heavy trading may count less of a busy account's day than the others.

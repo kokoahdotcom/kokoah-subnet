@@ -9,11 +9,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from kokoah_subnet.mechanism.fills import Fill
-from kokoah_subnet.mechanism.proof import ASSETS, Gap, OrderIndex, OrderInfo, parse_order_status
+from kokoah_subnet.mechanism.proof import ASSETS, Gap, OrderIndex, OrderInfo, compact_tx, parse_order_status
 
 from .hyperliquid import HyperliquidInfo
 from .recorder import read_address
@@ -22,6 +23,7 @@ from .store import Store
 MAX_ORDER_LOOKUPS = 200  # orderStatus reads per address and day
 MAX_OWN_TX_LOOKUPS = 100  # taker transactions read one by one per address and day (each a cheap order can force)
 MAX_ROUNDS = 40  # evaluations per address and day (each round reads the orders the last one asked for)
+PROOFS_AT_ONCE = 1  # addresses whose recording is loaded at once (each can be large)
 ZERO_HASH = "0x" + "0" * 64  # the hash of fills no transaction of the address made (the exchange's own)
 
 log = logging.getLogger("kokoah_subnet.validator")
@@ -82,9 +84,38 @@ async def prove_history_fills(
         gaps.append(Gap(newest, int(time.time() * 1000), None))
         notes.append(f"the latest transactions not read ({exc}): what came after the recording needs its own proof")
     candidates = [f for f in fills if f.source == "history"]
-    recorded = store.explorer_txs(a)
-    gaps += store.recording_gaps(a)
-    index = await asyncio.to_thread(OrderIndex, recorded, builder, a, gaps)
+    async with _slot():  # one recording loaded at a time, off the event loop
+        recorded = await asyncio.to_thread(store.explorer_txs, a)
+        gaps += store.recording_gaps(a)
+        index = await asyncio.to_thread(OrderIndex, recorded, builder, a, gaps)
+        known = {str(t.get("hash", "")).lower() for t in recorded}
+        del recorded
+        return await _prove(hl, store, a, builder, fills, candidates, index, known, lookups, strict, notes)
+
+
+_SLOTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+def _slot() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    if loop not in _SLOTS:
+        _SLOTS[loop] = asyncio.Semaphore(PROOFS_AT_ONCE)
+    return _SLOTS[loop]
+
+
+async def _prove(
+    hl: HyperliquidInfo,
+    store: Store,
+    a: str,
+    builder: str,
+    fills: Sequence[Fill],
+    candidates: list[Fill],
+    index: OrderIndex,
+    known: set[str],
+    lookups: Lookups,
+    strict: bool,
+    notes: list[str],
+) -> tuple[list[Fill], list[Fill], list[str]]:
     proven: set[int] = set()
     orders: dict[int, OrderInfo | None] = {}
     asked = 0
@@ -125,7 +156,6 @@ async def prove_history_fills(
                 orders[oid] = None
                 failed += 1
     # a taker fill not proven by the recording: its own transaction, read one by one (a recorded one adds nothing)
-    known = {str(t.get("hash", "")).lower() for t in recorded}
     takers = sorted(
         {
             f.hash.lower()
@@ -145,7 +175,9 @@ async def prove_history_fills(
         tx = body.get("tx") if isinstance(body, Mapping) else None
         if isinstance(tx, Mapping) and h in OrderIndex([{**tx, "hash": h}], builder, a).builder_hashes:
             found.add(h)
-            store.put_explorer_txs(a, [{**tx, "hash": h}], source="lookup")
+            kept_tx = compact_tx({**tx, "hash": h})
+            if kept_tx is not None:
+                store.put_explorer_txs(a, [kept_tx], source="lookup")
     proven |= {i for i, f in enumerate(candidates) if f.crossed and f.hash and f.hash.lower() in found}
     if capped:
         notes.append(f"{capped} orders beyond the daily orderStatus cap")

@@ -127,10 +127,12 @@ builder:
 
 A client order id that fails this (an id also used by another order) gets a second chance from the fill's own
 order: the transaction of its millisecond (`orderStatus`) must be a Kokoah placement of it, or an edit traced back the
-same way (a triggered order's time is its trigger's, so one without a client order id is never matched that way).
+same way (a triggered order's time is its trigger's, so no triggered order is matched that way).
 `orderStatus` is read for at most 200 orders a day per address, in order-id order. Where the recording has a gap (a
 full list whose oldest transaction is newer than the newest one read before, as after a validator was down while an
-address traded fast; the time before an address's first read; and transactions forgotten after 45 days), an order
+address traded fast; the time before an address's first read; transactions forgotten after 45 days; and the rest of
+a UTC day once an address placed or changed more than 30,000 orders in it, whose open orders are read when the day
+is over), an order
 could have been placed unseen: the address's open orders (`frontendOpenOrders`) are read at once, and from the gap on
 the client order ids of all of them prove nothing alone, nor does any id for a fill between the gap and that read
 (stamped when its answer came); forgotten transactions leave the ids that orders other than Kokoah placements gave in

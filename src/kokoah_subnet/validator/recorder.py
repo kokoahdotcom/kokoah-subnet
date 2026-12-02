@@ -19,7 +19,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
-from kokoah_subnet.mechanism.proof import KINDS, open_order_cloids
+from kokoah_subnet.mechanism.proof import compact_tx, open_order_cloids, origin_count
 
 from .hyperliquid import HyperliquidInfo
 from .store import Store
@@ -35,6 +35,7 @@ BINDINGS_EVERY_S = 600  # the chain's published bindings, read again this often 
 BINDINGS_TIMEOUT_S = 60
 INSPECT_MARGIN_MS = 60_000  # a read of open orders counts from this long after its answer (clocks differ)
 KEEP_DAYS = 45  # recorded transactions older than this are forgotten (their unproven client order ids stay tainted)
+MAX_ORDERS_PER_DAY = 30_000  # orders placed or changed that are kept per address and UTC day: the rest is a gap
 PRUNE_EVERY_S = 86_400
 
 Published = Callable[[], Awaitable[Sequence[Any]]]  # the chain's published bindings (`read_bindings`)
@@ -45,7 +46,7 @@ def save_read(store: Store, address: str, txs: Sequence[Mapping[str, Any]]) -> i
     is full and starts after everything read before (or is the address's first). Returns how many were new."""
     a = address.lower()
     times = [t for t in (_time(x) for x in txs) if t > 0]
-    store.put_explorer_txs(a, [t for t in txs if isinstance(t, Mapping) and _kind(t) in KINDS and _time(t) > 0])
+    keep(store, a, txs)
     before = store.get_meta(f"rec_newest:{a}")
     full = len(txs) >= FULL and bool(times)
     if full and before is None:
@@ -58,13 +59,40 @@ def save_read(store: Store, address: str, txs: Sequence[Mapping[str, Any]]) -> i
     return sum(1 for t in times if before is None or t > int(before))
 
 
+def keep(store: Store, address: str, txs: Sequence[Mapping[str, Any]]) -> int:
+    """Store the order transactions of a read that are new (what a proof reads of them), oldest first, at most
+    `MAX_ORDERS_PER_DAY` orders per UTC day: past that, the rest of the day is a gap (its open orders are read once
+    the day is over). Returns how many were stored."""
+    a = address.lower()
+    fresh = [c for c in (compact_tx(t) for t in txs) if c is not None and _time(c) > 0]
+    known = store.known_tx_hashes(a, [c["hash"] for c in fresh])
+    stored = []
+    for c in sorted((c for c in fresh if c["hash"] not in known), key=_time):
+        day = _time(c) // 86_400_000
+        if store.get_meta(f"rec_capped:{a}:{day}") is not None:
+            continue
+        count = int(store.get_meta(f"rec_count:{a}:{day}", "0") or 0) + origin_count(c)
+        if count > MAX_ORDERS_PER_DAY:
+            store.set_meta(f"rec_capped:{a}:{day}", str(_time(c)))
+            store.put_recording_gap(a, _time(c), (day + 1) * 86_400_000 - 1)
+            store.put_error(
+                None, None, a, "recorder", f"over {MAX_ORDERS_PER_DAY} orders on day {day}: a gap to its end"
+            )
+            continue
+        store.set_meta(f"rec_count:{a}:{day}", str(count))
+        stored.append(c)
+    return store.put_explorer_txs(a, stored)
+
+
 async def inspect_gaps(
     hl: HyperliquidInfo, store: Store, address: str, now: float | None = None, attempts: int = 4
 ) -> int:
     """Read the address's open orders once for its gaps not inspected yet; returns how many were inspected. The read
     counts from when its answer came (and a margin), never from when the pass began."""
     a = address.lower()
-    gaps = store.uninspected_gaps(a)  # those found before this read: a gap found meanwhile waits for its own
+    clock = time.time() if now is None else now
+    # those found before this read, and over: a gap found meanwhile, or one that runs to the end of the day, waits
+    gaps = store.uninspected_gaps(a, ended_by_ms=int(clock * 1000))
     if not gaps:
         return 0
     orders = await hl.post({"type": "frontendOpenOrders", "user": a}, attempts=attempts)
@@ -148,7 +176,9 @@ async def record_step(
     if clock - float(store.get_meta("rec_pruned_at", "0") or 0) >= PRUNE_EVERY_S:
         store.set_meta("rec_pruned_at", repr(clock))
         store.prune_recording(int((clock - KEEP_DAYS * 86_400) * 1000), builder)
-    behind = round(clock - due[0][0]) if due else 0  # how late the most overdue read was (the recorder's lag)
+    # the recorder's lag: the oldest successful read of an address read before
+    last = [float(v) for v in (store.get_meta(f"rec_read_at:{a}") for a in addresses) if v is not None]
+    behind = round(clock - min(last)) if last else 0
     return {"addresses": len(addresses), "read": read, "new": new, "failed": failed, "behind_s": behind}
 
 
@@ -157,8 +187,3 @@ def _time(t: Any) -> int:
         return int(t.get("time", 0)) if isinstance(t, Mapping) else 0
     except (TypeError, ValueError):
         return 0
-
-
-def _kind(t: Mapping[str, Any]) -> Any:
-    action = t.get("action")
-    return action.get("type") if isinstance(action, Mapping) else None

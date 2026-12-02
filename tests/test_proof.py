@@ -19,9 +19,13 @@ from kokoah_subnet.mechanism.proof import (
     OrderIndex,
     OrderInfo,
     Resolution,
+    _Spans,
+    compact_tx,
     open_order_cloids,
+    origin_count,
     parse_order_status,
 )
+from kokoah_subnet.validator import recorder
 from kokoah_subnet.validator.hyperliquid import HyperliquidInfo
 from kokoah_subnet.validator.proof import Lookups, prove_history_fills
 from kokoah_subnet.validator.recorder import (
@@ -29,6 +33,7 @@ from kokoah_subnet.validator.recorder import (
     INSPECT_MARGIN_MS,
     MAX_INTERVAL_S,
     MIN_INTERVAL_S,
+    inspect_gaps,
     read_address,
     record_step,
     save_read,
@@ -410,13 +415,14 @@ async def test_a_pass_reads_the_due_addresses_and_retries_a_failed_one_soon(tmp_
     hl = _explorer({"userDetails": details}, asked)
     now = T0 / 1000
     report = await record_step(store, hl, bindings, now)
-    assert report == {"addresses": 3, "read": 2, "new": 6, "failed": 1, "behind_s": round(now)}
+    assert report == {"addresses": 3, "read": 2, "new": 6, "failed": 1, "behind_s": 0}
     assert {b["user"] for b in asked} == {accepted, published, broken}
     assert float(store.get_meta(f"rec_next_at:{broken}") or 0) == now + MIN_INTERVAL_S
     # a minute later only the failed address is due, and the chain's bindings are not read again yet
     asked.clear()
     report = await record_step(store, hl, bindings, now + 60)
     assert report["read"] == 0 and report["failed"] == 1 and {b["user"] for b in asked} == {broken}
+    assert report["behind_s"] == 60  # the two read a minute ago
     assert len(asked) == 1  # one attempt a pass
     assert chain_reads == [1]
     # an address that keeps failing waits longer each time
@@ -610,3 +616,85 @@ def test_an_inspection_marks_only_the_gaps_found_before_it(tmp_path: Path) -> No
     store.put_recording_gap(ME, 20, 30)  # found by another read while the open orders were being read
     assert store.inspect_recording_gaps(ME, 40, [C1], found) == 1
     assert store.recording_gaps(ME) == [Gap(5, 9, 40, frozenset({C1})), Gap(20, 30, None)]
+
+
+def test_spans_merge_and_hold_their_ends() -> None:
+    spans = _Spans([(10, 20), (15, 30), (40, 50), (50, 55), (70, 70)])
+    assert spans.starts == [10, 40, 70] and spans.ends == [30, 55, 70]
+    assert [t in spans for t in (9, 10, 30, 31, 39, 40, 55, 56, 70, 71)] == [
+        False, True, True, False, False, True, True, False, True, False,
+    ]  # fmt: skip
+    assert 5 not in _Spans([])
+
+
+def test_a_transaction_is_kept_as_what_a_proof_reads_of_it() -> None:
+    raw = _order(T0, "0xAB", C1)
+    raw["action"]["orders"][0]["t"] = {"trigger": {"isMarket": True, "triggerPx": "90", "tpsl": "sl"}}
+    raw["extra"] = "x" * 1000
+    kept = compact_tx(raw)
+    assert kept == {
+        "hash": "0xab",
+        "time": T0,
+        "user": ME,
+        "action": {
+            "type": "order",
+            "builder": {"b": BUILDER},
+            "orders": [{"a": 0, "b": True, "p": "100", "s": "1", "c": C1}],
+        },
+    }
+    edit = compact_tx({**_modify(T0 + 1, "0x02", 7, C2), "junk": 1})
+    assert edit is not None and edit["action"] == {
+        "type": "modify",
+        "oid": 7,
+        "order": {"a": 0, "b": True, "p": "101", "s": "1", "c": C2},
+    }
+    batch = {
+        "hash": "0x03",
+        "time": T0 + 2,
+        "user": ME,
+        "action": {"type": "batchModify", "modifies": [_edit(C2, C3), _edit(8, None)]},
+    }
+    kept_batch = compact_tx(batch)
+    assert kept_batch is not None and [m["oid"] for m in kept_batch["action"]["modifies"]] == [C2, 8]
+    assert [origin_count(t) for t in (kept, edit, kept_batch)] == [1, 1, 2]
+    # a failed one, or one that places or changes no order, is not kept
+    assert compact_tx({**_order(T0, "0x04", C1), "error": "Insufficient margin"}) is None
+    assert compact_tx({"hash": "0x05", "time": T0, "user": ME, "action": {"type": "cancel"}}) is None
+    assert compact_tx({"hash": "0x06", "time": T0, "user": ME, "action": "order"}) is None
+    # and a proof reads the same from it as from the whole transaction
+    txs = [_order(T0, "0x10", C1), _modify(T0 + 5, "0x11", C1, C2), batch]
+    small = [c for c in (compact_tx(t) for t in txs) if c is not None]
+    for f in (_fill(T0 + 3, C1), _fill(T0 + 6, C2), _fill(T0 + 9, C3)):
+        assert _r(OrderIndex(small, BUILDER, ME), f) == _r(OrderIndex(txs, BUILDER, ME), f)
+
+
+def test_a_read_keeps_no_failed_transaction_and_knows_its_own(tmp_path: Path) -> None:
+    store = Store(tmp_path / "v.sqlite")
+    failed = {**_order(T0, "0x01", C1), "error": "Order has invalid price"}
+    save_read(store, ME, [_order(T0 + 1, "0x02", C2), failed])
+    assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x02"]
+    assert store.known_tx_hashes(ME, ["0x02", "0X01", "0x03"]) == {"0x02"}
+    assert store.known_tx_hashes(OTHER, ["0x02"]) == set()
+
+
+async def test_past_the_daily_cap_the_rest_of_the_day_is_a_gap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An address that places more orders in a day than the recorder keeps makes the rest of that day a gap, whose
+    open orders are read once the day is over (orders placed after that read prove themselves)."""
+    monkeypatch.setattr(recorder, "MAX_ORDERS_PER_DAY", 3)
+    store = Store(tmp_path / "v.sqlite")
+    day_end = (T0 // 86_400_000 + 1) * 86_400_000 - 1
+    save_read(store, ME, [_order(T0 + i, f"0x{i:02x}", C1) for i in reversed(range(5))])
+    assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x00", "0x01", "0x02"]
+    assert store.recording_gaps(ME) == [Gap(T0 + 3, day_end, None)]
+    assert store.execute_sql("select stage from errors") == [{"stage": "recorder"}]
+    # the rest of the day is not kept, even read again later; the next day is
+    save_read(store, ME, [_order(day_end + 10, "0xaa", C2), _order(T0 + 9, "0x09", C1)])
+    assert [r["hash"] for r in store.explorer_txs(ME)] == ["0x00", "0x01", "0x02", "0xaa"]
+    assert len(store.recording_gaps(ME)) == 1
+    # its open orders are read only once the day is over
+    asked: list[dict[str, Any]] = []
+    hl = _explorer({"frontendOpenOrders": [{"cloid": C1, "children": []}]}, asked)
+    assert await inspect_gaps(hl, store, ME, now=(T0 + 60_000) / 1000) == 0 and asked == []
+    assert await inspect_gaps(hl, store, ME, now=(day_end + 1) / 1000) == 1
+    assert store.recording_gaps(ME) == [Gap(T0 + 3, day_end, day_end + 1 + INSPECT_MARGIN_MS, frozenset({C1}))]
+    await hl.close()

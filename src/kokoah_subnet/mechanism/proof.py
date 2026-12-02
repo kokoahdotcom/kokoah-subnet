@@ -292,6 +292,49 @@ def _origins(tx: Mapping[str, Any], builder: str, user: str, builder_hashes: set
     return out
 
 
+def compact_tx(tx: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What a proof reads of a transaction (its hash, time, signer, and of its action the type, the builder and each
+    order's asset, side, price, size and client order id, or each edit's order id): None for a failed one or one that
+    places or changes no order."""
+    if not isinstance(tx, Mapping) or tx.get("error") or not tx.get("hash"):
+        return None
+    action = tx.get("action")
+    if not isinstance(action, Mapping) or action.get("type") not in KINDS:
+        return None
+
+    def order(o: Mapping[str, Any]) -> dict[str, Any]:
+        return {k: o[k] for k in ("a", "b", "p", "s", "c") if k in o}
+
+    kind = action["type"]
+    out: dict[str, Any] = {"type": kind}
+    if kind == "order":
+        b = action.get("builder")
+        if isinstance(b, Mapping):
+            out["builder"] = {"b": b.get("b")}
+        out["orders"] = [order(o) for o in _maps(action.get("orders"))]
+    elif kind == "modify":
+        e = action.get("order")
+        out.update(oid=action.get("oid"), order=order(e) if isinstance(e, Mapping) else {})
+    else:
+        out["modifies"] = [
+            {"oid": m.get("oid"), "order": order(m["order"]) if isinstance(m.get("order"), Mapping) else {}}
+            for m in _maps(action.get("modifies"))
+        ]
+    return {"hash": str(tx["hash"]).lower(), "time": tx.get("time"), "user": tx.get("user"), "action": out}
+
+
+def origin_count(tx: Mapping[str, Any]) -> int:
+    """How many orders a transaction places or changes (what the recorder's daily cap counts)."""
+    action = tx.get("action")
+    if not isinstance(action, Mapping):
+        return 0
+    if action.get("type") == "order":
+        return len(_maps(action.get("orders")))
+    if action.get("type") == "batchModify":
+        return len(_maps(action.get("modifies")))
+    return 1
+
+
 def unproven_cloids(transactions: Iterable[Mapping[str, Any]], builder: str | None, user: str) -> set[str]:
     """The client order ids that orders other than placements with `builder` gave (all of them without a builder):
     what must stay known about transactions that are forgotten."""
