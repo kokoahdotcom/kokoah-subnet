@@ -105,9 +105,10 @@ uv run kokoah-subnet miner show --network finney --netuid 39
 
 Your hotkey should appear with your address and a valid signature.
 
-A link counts for every day scored after it is accepted. A day is scored a few hours after it ends, so a link made
-today covers all of today's trades, including those made before you linked. Days scored before your link was
-accepted never pay.
+A link counts for every day scored after it is accepted. From 2026-12-06 a day is scored at 01:00 UTC (until then, a
+few hours after it ends), so a link made today covers all of today's trades, including those made before you linked.
+Trade from the linked account itself: a sub-account's or a vault's trades are its own, not the linked account's. Days
+scored before your link was accepted never pay.
 
 ## 5. Trade
 

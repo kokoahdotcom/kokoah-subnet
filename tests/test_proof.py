@@ -743,3 +743,12 @@ def test_a_failed_write_never_leaves_a_capped_day_without_its_gap(
     save_read(store, ME, txs)  # the same read again: counted more than once, so the gap starts earlier, never later
     assert store.recording_gaps(ME) == [Gap(T0, day_end, None)]
     assert store.explorer_txs(ME) == []
+
+
+def test_an_order_with_a_zero_builder_fee_is_still_a_kokoah_order() -> None:
+    """During a zero-fee promotion Kokoah's orders carry the builder with f = 0: the builder address is what counts."""
+    free = _order(T0, "0x01", C1)
+    free["action"]["builder"]["f"] = 0
+    index = OrderIndex([free, _order(T0 + 1, "0x02", builder=None)], BUILDER, ME)
+    assert index.builder_hashes == {"0x01"}
+    assert _r(index, _fill(T0 + 5, C1)) is True and _r(index, _fill(T0 + 6, h="0x01", crossed=True)) is True

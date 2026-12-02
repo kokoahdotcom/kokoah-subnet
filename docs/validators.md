@@ -1,8 +1,8 @@
 # Validator guide
 
 A Kokoah subnet validator scores every miner once a day from public data and sets weights on chain. It reads each
-linked account's own fills and account history on Hyperliquid, the exchange's daily file of Kokoah builder fills,
-and the chain; it holds no Hyperliquid keys and never trades. Every validator running the same code on the same
+linked account's own orders, fills and account history on Hyperliquid (until 2026-12-05, also the exchange's daily
+file of Kokoah builder fills), and the chain; it holds no Hyperliquid keys and never trades. Every validator running the same code on the same
 public data computes the same scores.
 
 This guide covers setup, configuration, operation and monitoring. What the validator computes is described in the
