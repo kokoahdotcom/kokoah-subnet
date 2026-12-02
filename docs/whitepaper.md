@@ -2,7 +2,7 @@
 
 ## Trading intelligence, proven in the market
 
-Whitepaper, version 3.6, November 2026. Mechanism specification v7.1.
+Whitepaper, version 3.6, November 2026. Mechanism specification v7.2.
 
 ### Summary
 
@@ -483,13 +483,16 @@ splits between A and B in the ratio 0.8 to 0.88: 281.1 and 309.3 alpha. A is pai
 
 ### Appendix C. A validator's day
 
-1. Fetch the previous UTC day's per-builder fill file (waiting up to twelve hours after the day for it, or eight
-   when no linked account's own history shows a builder fee that day); verify its hash against Kokoah's on-chain
-   commitment.
+1. Through the day, record every linked account's own order transactions from the exchange's explorer. Until
+   2026-12-05, fetch the previous UTC day's per-builder fill file (waiting up to twelve hours after the day for it,
+   or eight when no linked account's own history shows a builder fee that day) and verify its hash against Kokoah's
+   on-chain commitment; from 2026-12-06, score the day one hour after it ends without the file, which is only
+   compared once it comes.
 2. Read every commitment on the subnet; resolve which account each hotkey is linked to, and which links are agents.
 3. Challenge every agent's sealed machine and verify its token, its code fingerprint and the account's trading keys.
-4. For each linked account: fetch its own fills, merge them with the daily file, confirm each history-only fill's
-   order carried the builder code from the account's own signed orders, name counterparties by trade id against the
+4. For each linked account: fetch its own fills, merge them with the daily file (until 2026-12-05), confirm each
+   history-only fill's order carried the builder code from the account's own signed orders (from 2026-12-06, traced
+   through the recorded orders and their edits), name counterparties by trade id against the
    other linked accounts and the related accounts; check off-market fills against the exchange's minute candles;
    read account value and ledger for returns and flows, positions, the fee schedule, sub-accounts and transfer
    partners for clusters; read the account's recorded value history for the day's average; read the day's stake and
