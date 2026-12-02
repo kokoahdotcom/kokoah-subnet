@@ -1116,28 +1116,41 @@ class Store:
             for a, z, i, ids in rows
         ]
 
-    def inspect_recording_gaps(self, address: str, inspected_ms: int, cloids: Iterable[str]) -> int:
-        """Mark the address's gaps whose open orders were not read yet as read at `inspected_ms`, with the client order
-        ids of those open orders; returns how many."""
+    def inspect_recording_gaps(
+        self, address: str, inspected_ms: int, cloids: Iterable[str], gap_ids: Iterable[int] | None = None
+    ) -> int:
+        """Mark the address's gaps whose open orders were not read yet (those of `gap_ids` only, when given: the ones
+        found before the read) as read at `inspected_ms`, with the client order ids of those open orders; returns how
+        many."""
         a = address.lower()
         ids = sorted(set(cloids))
+        targets = self.uninspected_gaps(a) if gap_ids is None else sorted(set(gap_ids))
+        n = 0
         with self._engine.begin() as c:
-            n = c.execute(
-                S.recording_gaps.update()
-                .where(S.recording_gaps.c.address == a, S.recording_gaps.c.inspected_ms.is_(None))
-                .values(inspected_ms=int(inspected_ms), cloids=ids)
-            ).rowcount
-        return int(n or 0)
+            for gid in targets:
+                n += (
+                    c.execute(
+                        S.recording_gaps.update()
+                        .where(
+                            S.recording_gaps.c.id == gid,
+                            S.recording_gaps.c.address == a,
+                            S.recording_gaps.c.inspected_ms.is_(None),
+                        )
+                        .values(inspected_ms=int(inspected_ms), cloids=ids)
+                    ).rowcount
+                    or 0
+                )
+        return n
 
-    def uninspected_gaps(self, address: str) -> int:
+    def uninspected_gaps(self, address: str) -> list[int]:
+        """The ids of the address's gaps whose open orders were not read yet."""
         with self._engine.connect() as c:
-            return int(
-                c.execute(
-                    select(func.count())
-                    .select_from(S.recording_gaps)
-                    .where(S.recording_gaps.c.address == address.lower(), S.recording_gaps.c.inspected_ms.is_(None))
-                ).scalar_one()
-            )
+            rows = c.execute(
+                select(S.recording_gaps.c.id)
+                .where(S.recording_gaps.c.address == address.lower(), S.recording_gaps.c.inspected_ms.is_(None))
+                .order_by(S.recording_gaps.c.id)
+            ).all()
+        return [int(r[0]) for r in rows]
 
     def prune_recording(self, before_ms: int, builder: str | None = None) -> int:
         """Forget recorded transactions older than `before_ms`; returns how many. Forgetting is a gap from the start:
@@ -1151,12 +1164,13 @@ class Store:
                     S.explorer_txs.c.action, S.explorer_txs.c.error,
                 ).where(S.explorer_txs.c.time_ms < before)
             ).all()  # fmt: skip
+            absorbed = (
+                S.recording_gaps.c.to_ms <= before,
+                S.recording_gaps.c.inspected_ms.is_not(None),
+                S.recording_gaps.c.inspected_ms <= before,
+            )
             gone = c.execute(
-                select(S.recording_gaps.c.id, S.recording_gaps.c.address, S.recording_gaps.c.cloids).where(
-                    S.recording_gaps.c.to_ms <= before,
-                    S.recording_gaps.c.inspected_ms.is_not(None),
-                    S.recording_gaps.c.inspected_ms <= before,
-                )
+                select(S.recording_gaps.c.id, S.recording_gaps.c.address, S.recording_gaps.c.cloids).where(*absorbed)
             ).all()
             by_address: dict[str, list[dict[str, Any]]] = {}
             for a, h, t, u, act, e in old:
@@ -1166,7 +1180,7 @@ class Store:
             for _gid, a, ids in gone:
                 taint.setdefault(str(a), set()).update(str(x) for x in (ids or []))
             if gone:
-                c.execute(delete(S.recording_gaps).where(S.recording_gaps.c.id.in_([g for g, _, _ in gone])))
+                c.execute(delete(S.recording_gaps).where(*absorbed))
             for a, ids in taint.items():
                 c.execute(
                     insert(S.recording_gaps).values(

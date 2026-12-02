@@ -102,6 +102,25 @@ class Origin:
 
 
 Resolution = bool | frozenset[int]  # True proven, False not, or the order ids (and ASSETS) needed first
+_FOREVER = 2**63 - 1
+
+
+class _Spans:
+    """Closed time spans, merged, for a lookup in logarithmic time."""
+
+    def __init__(self, spans: Iterable[tuple[int, int]]) -> None:
+        merged: list[list[int]] = []
+        for a, z in sorted(spans):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], z)
+            else:
+                merged.append([a, z])
+        self.starts = [a for a, _ in merged]
+        self.ends = [z for _, z in merged]
+
+    def __contains__(self, t: int) -> bool:
+        i = bisect_right(self.starts, t) - 1
+        return i >= 0 and t <= self.ends[i]
 
 
 class OrderIndex:
@@ -129,6 +148,8 @@ class OrderIndex:
         for g in self.gaps:
             for c in g.cloids:
                 self.taint_from[c] = min(self.taint_from.get(c, g.start), g.start)
+        self._blind = _Spans((g.start, g.inspected if g.inspected is not None else _FOREVER) for g in self.gaps)
+        self._gap = _Spans((g.start, g.end) for g in self.gaps)
 
     def tainted(self, cloid: str, time_ms: int) -> bool:
         return time_ms >= self.taint_from.get(cloid, time_ms + 1)
@@ -136,10 +157,10 @@ class OrderIndex:
     def blind(self, time_ms: int) -> bool:
         """Whether `time_ms` falls between a gap's start and the read of open orders after it (or after a gap whose
         open orders were never read)."""
-        return any(g.start <= time_ms and (g.inspected is None or time_ms <= g.inspected) for g in self.gaps)
+        return time_ms in self._blind
 
     def in_gap(self, time_ms: int) -> bool:
-        return any(g.start <= time_ms <= g.end for g in self.gaps)
+        return time_ms in self._gap
 
     def evaluate(self, orders: Mapping[int, OrderInfo | None], coin_of: Mapping[int, str] | None) -> Evaluation:
         """Every recorded order's verdict, given the `orderStatus` answers read so far (`orders`; None: unknown to
@@ -204,12 +225,11 @@ class Evaluation:
         if info.time_ms > until:
             return False
         here = self.ix.by_time.get(info.time_ms, [])
-        if here and not self.ix.in_gap(info.time_ms):
+        # a triggered order's time is its trigger's: whatever order was placed then is another one
+        if here and not info.trigger and not self.ix.in_gap(info.time_ms):
             origins = self.ix.origins
             if info.cloid:
                 anchors = [j for j in here if origins[j].cloid == info.cloid]
-            elif info.trigger:
-                anchors = []  # a triggered order's time is its trigger's: an order placed then is another one
             elif self.coin_of is None:
                 return frozenset({ASSETS})
             else:

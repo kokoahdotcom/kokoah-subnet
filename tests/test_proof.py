@@ -410,7 +410,7 @@ async def test_a_pass_reads_the_due_addresses_and_retries_a_failed_one_soon(tmp_
     hl = _explorer({"userDetails": details}, asked)
     now = T0 / 1000
     report = await record_step(store, hl, bindings, now)
-    assert report == {"addresses": 3, "read": 2, "new": 6, "failed": 1}
+    assert report == {"addresses": 3, "read": 2, "new": 6, "failed": 1, "behind_s": round(now)}
     assert {b["user"] for b in asked} == {accepted, published, broken}
     assert float(store.get_meta(f"rec_next_at:{broken}") or 0) == now + MIN_INTERVAL_S
     # a minute later only the failed address is due, and the chain's bindings are not read again yet
@@ -507,7 +507,7 @@ async def test_history_fills_are_kept_when_proven_and_refused_otherwise(tmp_path
         _fill(T0 + 3000, h="0x0a", crossed=False),  # a resting order the Kokoah taker crossed: not proven by it
     ]
     lookups = Lookups()
-    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, lookups, T0 / 1000 + 86_400)
+    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, lookups)
     assert kept == [file_fill, fills[1], fills[2], fills[4]]
     assert refused == [fills[3], fills[5], fills[6], fills[7]]
     assert notes == ["4 history fills not proven as Kokoah orders"]
@@ -523,7 +523,7 @@ async def test_a_failed_read_of_the_addresss_transactions_raises(tmp_path: Path)
     store = Store(tmp_path / "v.sqlite")
     hl = _explorer({}, [])
     with pytest.raises(Exception):  # noqa: B017 - the caller waits for any failure until the deadline
-        await prove_history_fills(hl, store, ME, BUILDER, [_fill(T0, C1)], Lookups(), T0 / 1000)
+        await prove_history_fills(hl, store, ME, BUILDER, [_fill(T0, C1)], Lookups())
     await hl.close()
 
 
@@ -539,10 +539,10 @@ def test_recorded_transactions_round_trip_once_each(tmp_path: Path) -> None:
     store.put_recording_gap(ME, 5, 9)
     store.put_recording_gap(ME, 5, 9)
     assert store.recording_gaps(ME) == [Gap(5, 9, None)]
-    assert store.uninspected_gaps(ME) == 1
+    assert len(store.uninspected_gaps(ME)) == 1
     assert store.inspect_recording_gaps(ME, 20, [C1]) == 1
     assert store.recording_gaps(ME) == [Gap(5, 9, 20, frozenset({C1}))]
-    assert store.uninspected_gaps(ME) == 0
+    assert store.uninspected_gaps(ME) == []
 
 
 async def test_past_the_deadline_a_failed_read_costs_only_what_needed_it(tmp_path: Path) -> None:
@@ -550,11 +550,63 @@ async def test_past_the_deadline_a_failed_read_costs_only_what_needed_it(tmp_pat
     hl = _explorer({"userDetails": {"txs": [_order(T0, "0x01", C1)]}}, [])  # orderStatus and txDetails are down
     fills = [_fill(T0 + 10, C1), _fill(T0 + 20, oid=9), _fill(T0 + 30, h="0x0c", crossed=True)]
     with pytest.raises(Exception):  # noqa: B017 - before the deadline the day is tried again
-        await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), T0 / 1000)
-    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), T0 / 1000, strict=False)
+        await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups())
+    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), strict=False)
     assert kept == [fills[0]] and refused == fills[1:]
     assert notes == [
         "2 reads failed past the deadline: what needed them is not proven",
         "2 history fills not proven as Kokoah orders",
     ]
     await hl.close()
+
+
+def test_a_triggered_order_is_never_matched_at_its_triggers_millisecond() -> None:
+    """Another builder's stop with C1, then a Kokoah order with C1 placed in the very block the stop triggers in:
+    the triggered fill is the stop's, whatever was placed at that millisecond."""
+    index = OrderIndex([_order(T0, "0x01", C1, builder=OTHER), _order(T0 + 90_000, "0x02", C1)], BUILDER, ME)
+    stop = OrderInfo(8, "BTC", True, 100.0, 1.0, T0 + 90_000, C1, trigger=True)
+    assert _r(index, _fill(T0 + 90_000, C1, oid=8), {8: stop}) is False
+    plain = OrderInfo(8, "BTC", True, 100.0, 1.0, T0 + 90_000, C1)
+    assert _r(index, _fill(T0 + 90_000, C1, oid=8), {8: plain}) is True  # a resting order placed then is that one
+
+
+async def test_a_proof_stamps_the_open_orders_it_reads_with_the_clock(tmp_path: Path) -> None:
+    store = Store(tmp_path / "v.sqlite")
+    hl = _explorer({"userDetails": {"txs": _txs(T0, FULL)}, "frontendOpenOrders": []}, [])
+    before = time.time()
+    await prove_history_fills(hl, store, ME, BUILDER, [_fill(T0 + 10, C1)], Lookups())
+    inspected = store.recording_gaps(ME)[0].inspected
+    assert inspected is not None and inspected >= before * 1000 + INSPECT_MARGIN_MS
+    await hl.close()
+
+
+async def test_past_the_deadline_a_failed_last_read_leaves_its_time_unproven(tmp_path: Path) -> None:
+    """The final read fails: what came after the newest recorded transaction was never seen, so the fills from then
+    on count by their own transaction or order only; the earlier ones as usual."""
+    store = Store(tmp_path / "v.sqlite")
+    save_read(store, ME, [_order(T0 - 100, "0x00", C2), _order(T0, "0x01", C1)])
+    hl = _explorer({}, [])
+    fills = [_fill(T0 - 50, C2), _fill(T0 + 10, C1)]
+    kept, refused, notes = await prove_history_fills(hl, store, ME, BUILDER, fills, Lookups(), strict=False)
+    assert kept == [fills[0]] and refused == [fills[1]]
+    assert notes[0].startswith("the latest transactions not read")
+    await hl.close()
+
+
+def test_forgetting_twice_keeps_one_gap_with_every_tainted_id(tmp_path: Path) -> None:
+    store = Store(tmp_path / "v.sqlite")
+    day = 86_400_000
+    store.put_explorer_txs(ME, [_order(T0, "0x01", C1, builder=OTHER), _order(T0 + 2 * day, "0x02", C2, builder=None)])
+    store.prune_recording(T0 + day, BUILDER)
+    store.prune_recording(T0 + 3 * day, BUILDER)
+    assert store.recording_gaps(ME) == [Gap(0, T0 + 3 * day, 0, frozenset({C1, C2}))]
+    assert store.explorer_txs(ME) == []
+
+
+def test_an_inspection_marks_only_the_gaps_found_before_it(tmp_path: Path) -> None:
+    store = Store(tmp_path / "v.sqlite")
+    store.put_recording_gap(ME, 5, 9)
+    found = store.uninspected_gaps(ME)
+    store.put_recording_gap(ME, 20, 30)  # found by another read while the open orders were being read
+    assert store.inspect_recording_gaps(ME, 40, [C1], found) == 1
+    assert store.recording_gaps(ME) == [Gap(5, 9, 40, frozenset({C1})), Gap(20, 30, None)]

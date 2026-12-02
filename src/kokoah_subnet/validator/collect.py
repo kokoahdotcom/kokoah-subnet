@@ -855,7 +855,7 @@ async def collect_and_score(
             # transactions recorded through the day (validator/recorder.py)
             try:
                 merged, _refused, notes = await prove_history_fills(
-                    hl, store, address, builder, merged, lookups, now_ts, strict=not past_deadline
+                    hl, store, address, builder, merged, lookups, strict=not past_deadline
                 )
             except Exception as exc:
                 store.put_error(day, hk, address, "builder", f"orders unavailable: {exc}")

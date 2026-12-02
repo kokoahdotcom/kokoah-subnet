@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from kokoah_subnet.mechanism.fills import Fill
-from kokoah_subnet.mechanism.proof import ASSETS, OrderIndex, OrderInfo, parse_order_status
+from kokoah_subnet.mechanism.proof import ASSETS, Gap, OrderIndex, OrderInfo, parse_order_status
 
 from .hyperliquid import HyperliquidInfo
 from .recorder import read_address
@@ -62,7 +63,6 @@ async def prove_history_fills(
     builder: str,
     fills: Sequence[Fill],
     lookups: Lookups,
-    now: float | None = None,
     strict: bool = True,
 ) -> tuple[list[Fill], list[Fill], list[str]]:
     """(kept, refused, notes): the fills that are not from the history alone are kept as they are; each history fill
@@ -71,15 +71,20 @@ async def prove_history_fills(
     so a large recording never holds up the validator's weights."""
     a = address.lower()
     notes: list[str] = []
+    gaps = []
     try:
-        await read_address(hl, store, a, now)
+        await read_address(hl, store, a)  # the clock of each answer: never the scoring pass's start
     except Exception as exc:
         if strict:
             raise
-        notes.append(f"the latest transactions not read ({exc}): proven from the recording so far")
+        # the time since the newest transaction recorded was never read: a gap whose open orders were never read
+        newest = int(store.get_meta(f"rec_newest:{a}", "0") or 0)
+        gaps.append(Gap(newest, int(time.time() * 1000), None))
+        notes.append(f"the latest transactions not read ({exc}): what came after the recording needs its own proof")
     candidates = [f for f in fills if f.source == "history"]
     recorded = store.explorer_txs(a)
-    index = await asyncio.to_thread(OrderIndex, recorded, builder, a, store.recording_gaps(a))
+    gaps += store.recording_gaps(a)
+    index = await asyncio.to_thread(OrderIndex, recorded, builder, a, gaps)
     proven: set[int] = set()
     orders: dict[int, OrderInfo | None] = {}
     asked = 0

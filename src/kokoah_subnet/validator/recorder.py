@@ -64,13 +64,14 @@ async def inspect_gaps(
     """Read the address's open orders once for its gaps not inspected yet; returns how many were inspected. The read
     counts from when its answer came (and a margin), never from when the pass began."""
     a = address.lower()
-    if not store.uninspected_gaps(a):
+    gaps = store.uninspected_gaps(a)  # those found before this read: a gap found meanwhile waits for its own
+    if not gaps:
         return 0
     orders = await hl.post({"type": "frontendOpenOrders", "user": a}, attempts=attempts)
     if not isinstance(orders, list):
         raise RuntimeError(f"no open orders list for {a}")
     stamp = (time.time() if now is None else now) * 1000 + INSPECT_MARGIN_MS
-    return store.inspect_recording_gaps(a, int(stamp), open_order_cloids(orders))
+    return store.inspect_recording_gaps(a, int(stamp), open_order_cloids(orders), gaps)
 
 
 async def read_address(
@@ -147,7 +148,8 @@ async def record_step(
     if clock - float(store.get_meta("rec_pruned_at", "0") or 0) >= PRUNE_EVERY_S:
         store.set_meta("rec_pruned_at", repr(clock))
         store.prune_recording(int((clock - KEEP_DAYS * 86_400) * 1000), builder)
-    return {"addresses": len(addresses), "read": read, "new": new, "failed": failed}
+    behind = round(clock - due[0][0]) if due else 0  # how late the most overdue read was (the recorder's lag)
+    return {"addresses": len(addresses), "read": read, "new": new, "failed": failed, "behind_s": behind}
 
 
 def _time(t: Any) -> int:
