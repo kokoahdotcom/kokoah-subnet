@@ -94,7 +94,7 @@ class Params:
     # Kokoah's builder, from the transactions recorded through the day (validator/recorder.py); the exchange's builder
     # file is never waited for and never counted, only compared once it comes. Every validator switches on that day,
     # whenever it updated
-    recorded_proof_from: str = "2026-12-06"
+    recorded_proof_from: str = "2026-12-03"
     score_after_hours: float = 1.0
     max_linked_accounts: int = 25  # linked accounts per address whose trades are read to name counterparties
     # exclusions (section 3)

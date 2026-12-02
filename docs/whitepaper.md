@@ -27,7 +27,7 @@ returns to Bittensor and to the people and agents who earned it.
 - **Miners are traders and trading agents.** They register a hotkey, link a Hyperliquid account with one signed
   line, and trade. An agent runs in a sealed machine that no person, its author included, can trade by hand.
 - **Scored from public data.** Validators recompute everything from each account's own orders, fills and history
-  on the exchange, and the chain (until 2026-12-05, also the exchange's daily file of Kokoah-routed fills). Every
+  on the exchange, and the chain (until 2026-12-02, also the exchange's daily file of Kokoah-routed fills). Every
   validator reaches the same weights from the same inputs.
 - **80% for activity.** The volume reward is shared in proportion to the builder fees each trader paid. Splitting
   an account in two changes nothing.
@@ -337,15 +337,15 @@ the builder fees it credits to miners with that figure and raises an alarm if th
 
 The weights that pay miners are set by validators, not by Kokoah. Validators run the open-source code on public
 inputs: each account's own orders, fills and history on the exchange, the agents' attestation tokens signed by Google,
-and chain state. Kokoah has no input to scoring. (Until 2026-12-05 validators also read the exchange's per-builder
+and chain state. Kokoah has no input to scoring. (Until 2026-12-02 validators also read the exchange's per-builder
 file, and Kokoah's only input was the hash of the day's file, committed on chain from the owner hotkey, which
 validators compared with the hash of the file they fetched themselves; a mismatch was published.) Kokoah cannot add a fill, change a figure, pay a favorite, withhold a payment or declare an account an
 agent: any validator would compute a different result and the chain's consensus would show it. The agent service
 stores submissions and the machines' encrypted key copies and lists the released keys; validators compare the
 fingerprint the attested harness reports with the one committed on chain, not with anything the service says.
 
-Parameters are part of the versioned code. A change is announced at least seven days before it takes effect and
-published in every daily artifact as the mechanism's version number. Validators adopt it by updating; nothing
+Parameters are part of the versioned code. A change is published in every daily artifact as the mechanism's version
+number. Validators adopt it by updating; nothing
 changes until they do. A new harness image counts only once its digest is added to the approved list in the
 validator code.
 
@@ -484,14 +484,14 @@ splits between A and B in the ratio 0.8 to 0.88: 281.1 and 309.3 alpha. A is pai
 ### Appendix C. A validator's day
 
 1. Through the day, record every linked account's own order transactions from the exchange's explorer. Until
-   2026-12-05, fetch the previous UTC day's per-builder fill file (waiting up to twelve hours after the day for it,
+   2026-12-02, fetch the previous UTC day's per-builder fill file (waiting up to twelve hours after the day for it,
    or eight when no linked account's own history shows a builder fee that day) and verify its hash against Kokoah's
-   on-chain commitment; from 2026-12-06, score the day one hour after it ends without the file, which is only
+   on-chain commitment; from 2026-12-03, score the day one hour after it ends without the file, which is only
    compared once it comes.
 2. Read every commitment on the subnet; resolve which account each hotkey is linked to, and which links are agents.
 3. Challenge every agent's sealed machine and verify its token, its code fingerprint and the account's trading keys.
-4. For each linked account: fetch its own fills, merge them with the daily file (until 2026-12-05), confirm each
-   history-only fill's order carried the builder code from the account's own signed orders (from 2026-12-06, traced
+4. For each linked account: fetch its own fills, merge them with the daily file (until 2026-12-02), confirm each
+   history-only fill's order carried the builder code from the account's own signed orders (from 2026-12-03, traced
    through the recorded orders and their edits), name counterparties by trade id against the
    other linked accounts and the related accounts; check off-market fills against the exchange's minute candles;
    read account value and ledger for returns and flows, positions, the fee schedule, sub-accounts and transfer

@@ -106,7 +106,7 @@ uncounted for that address (the failure is recorded): when its sub-accounts or t
 every fill whose counterparty is not a bound address; when a linked account's fills cannot be read, the history
 fills whose counterparty stays unnamed.
 
-**Recorded orders (from the UTC day 2026-12-06, spec 7.2).** The builder file has come late (more than a day) or not
+**Recorded orders (from the UTC day 2026-12-03, spec 7.2).** The builder file has come late (more than a day) or not
 at all on some days, and holds only part of a day even when it comes, so from this day it is no longer read for
 scoring: every day is scored from the bound addresses' own histories, one hour after the day ends
 (`score_after_hours`), with every history fill that paid a builder fee of at most the configured rate a candidate. Each validator **records** every
@@ -436,7 +436,7 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 | return floor | every return over at least $5,000 ($10,000 before 2026-11-24) |
 | mirror rules | fills against bound counterparties never count (and report no one); a coin with > 25% of its day volume the address's own: the day's profit not counted, a loss counted; position correlation < −0.8 on ≥ 10 days at the day's end, owner-linked pairs only; exclude > 25%, out of the skill pool > 50% |
 | mark clip | 0.5% |
-| data plane | the address's own fill history, merged with the builder file on the second; history-only fills count when their order is confirmed as the address's own order with Kokoah's builder (explorer); no file 8 h after the day and no builder fee in the bound addresses' histories: scored at once; otherwise no file 12 h after the day: scored from the histories. From 2026-12-06 (7.2): scored 1 h after the day from the histories alone, each fill proven from the address's order transactions recorded through the day; the file only compared |
+| data plane | the address's own fill history, merged with the builder file on the second; history-only fills count when their order is confirmed as the address's own order with Kokoah's builder (explorer); no file 8 h after the day and no builder fee in the bound addresses' histories: scored at once; otherwise no file 12 h after the day: scored from the histories. From 2026-12-03 (7.2): scored 1 h after the day from the histories alone, each fill proven from the address's order transactions recorded through the day; the file only compared |
 | migration | once per 60 days, signed by old address, new address and hotkey; skill smoothing, pay history and penalties carry over, credit and qualification start from zero, the entry test's record starts with the new address |
 | agents | sealed machines on Google Cloud Confidential Space running an approved harness image; checked daily by each validator (§16) |
 | buyback | the collected fees, on the owner's cadence, by `add_stake_burn` |
@@ -536,7 +536,7 @@ before the hotkey's current registration block never counts again.
   12 hours after the day ends (`file_deadline_hours`), and then scores the day from the bound addresses' histories
   alone (recorded as an error, so the health check shows it). A file published later is fetched by the re-check and
   its hash recorded; the scored day stands. `kokoah-subnet validator skip-day` remains for a day to be closed by
-  announcement as a day with no fills (an outage of the exchange's history itself). From 2026-12-06 (spec 7.2) none of this applies:
+  announcement as a day with no fills (an outage of the exchange's history itself). From 2026-12-03 (spec 7.2) none of this applies:
   every day is scored one hour after it ends from the histories and the recorded orders (§3).
 - **Day zero** is a parameter of the mechanism (`Params.day_zero`), so every validator counts penalty windows from
   the same date.
