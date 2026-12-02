@@ -2199,7 +2199,9 @@ async def test_a_failed_pass_does_not_end_the_loop(tmp_path: Path, monkeypatch: 
 
     passes: list[str] = []
 
-    async def one_pass(cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None) -> Any:
+    async def one_pass(
+        cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None, params: Any = None
+    ) -> Any:
         passes.append(client)
         if len(passes) == 1:
             raise RuntimeError("websocket closed")
@@ -2255,7 +2257,9 @@ async def test_weights_go_out_every_pass_while_a_long_scoring_pass_runs(
 
     chain_passes: list[str] = []
 
-    async def chain(cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None) -> Any:
+    async def chain(
+        cfg: Any, store: Any, client: str, wallet: Any, target: str, now: Any = None, params: Any = None
+    ) -> Any:
         chain_passes.append(client)
         if len(chain_passes) == 3:
             release.set()  # the scoring pass finishes while the loop goes on

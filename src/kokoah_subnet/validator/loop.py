@@ -20,11 +20,13 @@ from sqlalchemy.engine import make_url
 from kokoah_subnet import __version__
 from kokoah_subnet.chain import NETWORKS
 from kokoah_subnet.mechanism import DEFAULT, SPEC_VERSION, Params
+from kokoah_subnet.mechanism.fills import Fill, parse_builder_csv
 
-from .builder_feed import NotPublished, download, sha256
+from .builder_feed import NotPublished, decompress, download, sha256
 from .chain import BLOCK_SECONDS, set_weights, snapshot, subnet_counters, weights_by_uid, weights_rate_limit
 from .collect import ValidatorConfig, collect_and_score
 from .hyperliquid import HyperliquidInfo
+from .recorder import record_step
 from .store import Store
 
 log = logging.getLogger("kokoah_subnet.validator")
@@ -97,13 +99,20 @@ def scoring_target(
     return (pending[0] if pending else previous_utc_day(now)), report
 
 
-def scoring_due(cfg: ValidatorConfig, store: Store, now: float | None = None, day: str | None = None) -> bool:
+def scoring_due(
+    cfg: ValidatorConfig, store: Store, now: float | None = None, day: str | None = None, params: Params = DEFAULT
+) -> bool:
     """Whether a pass would score now: the day is unscored, in order, not before the start day, and its last attempt
-    is at least `retry_missing_s` ago. Asked before any connection is opened for it."""
+    is at least `retry_missing_s` ago; from spec 7.2, never before `score_after_hours` after the day ends (every
+    validator then starts the day within its first pass after that hour). Asked before any connection is opened."""
     clock = now if now is not None else time.time()
     target, report = scoring_target(cfg, store, now, day)
     if store.day(target) is not None or "scored" in report or target < cfg.start_day:
         return False
+    if params.recorded_proof(target):
+        end_s = datetime.strptime(target, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() + 86_400
+        if clock < end_s + params.score_after_hours * 3600:
+            return False
     return clock - float(store.get_meta(f"attempt:{target}", "0") or 0) >= cfg.retry_missing_s
 
 
@@ -121,7 +130,7 @@ async def score_step(
     clock = now if now is not None else time.time()
     target, report = scoring_target(cfg, store, now, day)
     report.setdefault("scored", None)
-    if scoring_due(cfg, store, now, day):
+    if scoring_due(cfg, store, now, day, params):
         store.set_meta(f"attempt:{target}", str(clock))
         try:
             result = await collect_and_score(cfg, target, store, hl, client, params, now_ts=clock)
@@ -156,12 +165,39 @@ async def step(
     target, _ = scoring_target(cfg, store, now, day)
     report: dict[str, Any] = {"scored": None, "weights": None}
     report.update(await score_step(cfg, store, hl, client, params, now, day))
-    report.update(await chain_step(cfg, store, client, wallet, target, now))
+    report.update(await chain_step(cfg, store, client, wallet, target, now, params))
     return report
 
 
+def compare_file(store: Store, day: str, file_fills: list[Fill]) -> dict[str, tuple[int, float]]:
+    """Spec 7.2: the builder file's fills of the day's miners that the day did not count (not proven from the
+    recording, or not in the address's history), per address: recorded as an error each, for the operator to look
+    into. A check only: a scored day is never changed."""
+    counted = store.fill_keys(day)
+    miners = {a for a, *_ in counted} | {b.address.lower() for b in store.bindings().values()}
+    missed: dict[str, tuple[int, float]] = {}
+    for f in file_fills:
+        if f.user not in miners:
+            continue
+        key = f.match_key()
+        if counted.get(key, 0) > 0:
+            counted[key] -= 1
+            continue
+        n, fee = missed.get(f.user, (0, 0.0))
+        missed[f.user] = (n + 1, fee + f.builder_fee)
+    for address, (n, fee) in sorted(missed.items()):
+        store.put_error(day, None, address, "file check", f"{n} builder file fills (${fee:.2f} in fees) not counted")
+    return missed
+
+
 async def chain_step(
-    cfg: ValidatorConfig, store: Store, client: Any, wallet: Any, target: str, now: float | None = None
+    cfg: ValidatorConfig,
+    store: Store,
+    client: Any,
+    wallet: Any,
+    target: str,
+    now: float | None = None,
+    params: Params = DEFAULT,
 ) -> dict[str, Any]:
     """The chain's part of a pass: record the metagraph once a tempo, re-check `target`'s builder file later in the
     day, and submit the latest weights when they are due (`submit_weights`). Returns the report's `weights` (and
@@ -208,28 +244,35 @@ async def chain_step(
                 ]
             )
     # later in the day, fetch the builder file again: a file the exchange replaced would be visible as a changed hash,
-    # and a file published after a day scored without one gets its hash recorded. Tried at most hourly.
+    # and a file published after a day scored without one gets its hash recorded; from spec 7.2 (days scored without
+    # the file) its fills of the day's miners are compared with the fills counted. The day and the two before it (the
+    # exchange has published files two days late), each tried at most hourly.
     hour = datetime.fromtimestamp(clock, tz=UTC).hour
-    last_recheck = float(store.get_meta(f"recheck:{target}", "0") or 0)
-    if (
-        hour >= 6
-        and store.day(target) is not None
-        and store.file_recheck(target) is None
-        and clock - last_recheck >= cfg.retry_missing_s
-    ):
-        store.set_meta(f"recheck:{target}", str(clock))
+    for day in (target, Store.day_before(target), Store.day_before(Store.day_before(target))):
+        last_recheck = float(store.get_meta(f"recheck:{day}", "0") or 0)
+        if (
+            hour < 6
+            or store.day(day) is None
+            or store.file_recheck(day) is not None
+            or clock - last_recheck < cfg.retry_missing_s
+        ):
+            continue
+        store.set_meta(f"recheck:{day}", str(clock))
         try:
-            digest = sha256(await download(cfg.builder, target, cfg.builder_base_url))
-            store.put_file_recheck(target, digest)
-            scored = (store.file(target) or ("", 0))[0]
+            data = await download(cfg.builder, day, cfg.builder_base_url)
+            digest = sha256(data)
+            store.put_file_recheck(day, digest)
+            scored = (store.file(day) or ("", 0))[0]
             if not scored:
-                store.put_note(target, None, None, "file recheck", f"published after scoring: {digest}")
+                store.put_note(day, None, None, "file recheck", f"published after scoring: {digest}")
             elif scored != digest:
-                log.warning("builder file for %s changed after scoring (%s -> %s)", target, scored[:12], digest[:12])
-                store.put_error(target, None, None, "file recheck", f"hash changed {scored} -> {digest}")
-            report["file_recheck"] = {"day": target, "changed": bool(scored and scored != digest)}
+                log.warning("builder file for %s changed after scoring (%s -> %s)", day, scored[:12], digest[:12])
+                store.put_error(day, None, None, "file recheck", f"hash changed {scored} -> {digest}")
+            if params.recorded_proof(day):
+                compare_file(store, day, parse_builder_csv(decompress(data)))
+            report["file_recheck"] = {"day": day, "changed": bool(scored and scored != digest)}
         except Exception as exc:  # noqa: BLE001 - the recheck is a record, not an input
-            log.info("file recheck for %s: %s", target, exc)
+            log.info("file recheck for %s: %s", day, exc)
     # while older days are still pending, a newly scored day does not trigger a submission of its own: the chain
     # gets the weights of the latest day once a tempo, not one submission per day caught up
     caught_up = not pending_days(store, cfg.start_day, previous_utc_day(now))
@@ -355,7 +398,7 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
     async def scoring_pass() -> dict[str, Any]:
         # on a connection of its own, so the chain's part of each pass goes on beside it
         target, report = scoring_target(cfg, store, day=day)
-        if not scoring_due(cfg, store, day=day):
+        if not scoring_due(cfg, store, day=day, params=params):
             return report  # a backlog's pending days, or why a given day is out of order
         try:
             async with bt.Subtensor(cfg.network) as scoring_client:
@@ -389,8 +432,14 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                     while True:
                         report = {"scored": None, "weights": None, **scorer.poll()}
                         report.update(
-                            await chain_step(cfg, store, client, wallet, scoring_target(cfg, store, day=day)[0])
+                            await chain_step(
+                                cfg, store, client, wallet, scoring_target(cfg, store, day=day)[0], params=params
+                            )
                         )
+                        try:  # every bound address's orders, through the day (spec 7.2)
+                            report["recorded"] = await record_step(store, hl, client, cfg.netuid)
+                        except Exception as exc:  # noqa: BLE001 - a recorder pass never stops the validator
+                            log.warning("recorder pass failed: %s", exc)
                         log.info("step: %s", json.dumps(report, default=str))
                         await asyncio.sleep(cfg.poll_s)
             except Exception as exc:

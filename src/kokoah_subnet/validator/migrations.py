@@ -186,6 +186,7 @@ STEPS: list[tuple[int, str, Step]] = [
     (14, "earned_days: what the chain paid per hotkey and UTC day, from the recorded epochs", _backfill_earned),
     (15, "equity.offmarket_moves", _add_column("equity", "offmarket_moves", "json")),
     (16, "miner_days.legacy_credit", _add_column("miner_days", "legacy_credit", "double precision")),
+    (17, "explorer_txs and recording_gaps (new tables, made by create_all)", lambda c, is_postgres: None),
 ]
 
 

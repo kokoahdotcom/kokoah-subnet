@@ -1026,6 +1026,113 @@ class Store:
             ).scalar()
         return float(total or 0.0)
 
+    # ----- recorded transactions (spec 7.2 proof) -------------------------------------------------------------
+
+    def put_explorer_txs(self, address: str, txs: Iterable[Mapping[str, Any]], source: str = "read") -> int:
+        """Keep an address's transactions not recorded yet (one row per transaction hash); returns how many were new."""
+        a = address.lower()
+        rows = [t for t in txs if t.get("hash")]
+        if not rows:
+            return 0
+        with self._engine.begin() as c:
+            known = {
+                str(h)
+                for (h,) in c.execute(
+                    select(S.explorer_txs.c.hash).where(
+                        S.explorer_txs.c.address == a,
+                        S.explorer_txs.c.hash.in_([str(t["hash"]).lower() for t in rows]),
+                    )
+                )
+            }
+            new = 0
+            for t in rows:
+                h = str(t["hash"]).lower()
+                if h in known:
+                    continue
+                known.add(h)
+                raw = t.get("action")
+                action: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+                c.execute(
+                    insert(S.explorer_txs).values(
+                        address=a,
+                        hash=h,
+                        time_ms=int(t.get("time", 0)),
+                        user=str(t.get("user", "")).lower()[:42] or None,
+                        kind=str(action.get("type", ""))[:24] or None,
+                        action=dict(action),
+                        error=str(t["error"]) if t.get("error") else None,
+                        source=source,
+                        recorded_at=_now(),
+                    )
+                )
+                new += 1
+        return new
+
+    def explorer_txs(self, address: str, until_ms: int | None = None) -> list[dict[str, Any]]:
+        """An address's recorded transactions (oldest first), as the explorer gives them."""
+        q = select(
+            S.explorer_txs.c.hash, S.explorer_txs.c.time_ms, S.explorer_txs.c.user, S.explorer_txs.c.action,
+            S.explorer_txs.c.error,
+        ).where(S.explorer_txs.c.address == address.lower())  # fmt: skip
+        if until_ms is not None:
+            q = q.where(S.explorer_txs.c.time_ms <= until_ms)
+        with self._engine.connect() as c:
+            rows = c.execute(q.order_by(S.explorer_txs.c.time_ms, S.explorer_txs.c.id)).all()
+        return [{"hash": h, "time": int(t), "user": u, "action": a or {}, "error": e} for h, t, u, a, e in rows]
+
+    def explorer_tx_hashes(self, address: str, from_ms: int, to_ms: int) -> list[str]:
+        """The hashes of an address's recorded transactions in [from_ms, to_ms), oldest first (what is shared)."""
+        with self._engine.connect() as c:
+            rows = c.execute(
+                select(S.explorer_txs.c.hash)
+                .where(
+                    S.explorer_txs.c.address == address.lower(),
+                    S.explorer_txs.c.time_ms >= from_ms,
+                    S.explorer_txs.c.time_ms < to_ms,
+                    S.explorer_txs.c.error.is_(None),
+                )
+                .order_by(S.explorer_txs.c.time_ms, S.explorer_txs.c.id)
+            ).all()
+        return [str(h) for (h,) in rows]
+
+    def put_recording_gap(self, address: str, from_ms: int, to_ms: int) -> None:
+        a = address.lower()
+        with self._engine.begin() as c:
+            seen = c.execute(
+                select(S.recording_gaps.c.id).where(
+                    S.recording_gaps.c.address == a,
+                    S.recording_gaps.c.from_ms == int(from_ms),
+                    S.recording_gaps.c.to_ms == int(to_ms),
+                )
+            ).first()
+            if seen is None:
+                c.execute(
+                    insert(S.recording_gaps).values(address=a, from_ms=int(from_ms), to_ms=int(to_ms), found_at=_now())
+                )
+
+    def recording_gaps(self, address: str) -> list[tuple[int, int]]:
+        with self._engine.connect() as c:
+            rows = c.execute(
+                select(S.recording_gaps.c.from_ms, S.recording_gaps.c.to_ms).where(
+                    S.recording_gaps.c.address == address.lower()
+                )
+            ).all()
+        return [(int(a), int(z)) for a, z in rows]
+
+    def fill_keys(self, day: str) -> dict[tuple[str, str, int, float, float, str], int]:
+        """The day's recorded fills by their match key (address, coin, second, price, size, side), counted."""
+        out: dict[tuple[str, str, int, float, float, str], int] = {}
+        with self._engine.connect() as c:
+            rows = c.execute(
+                select(
+                    S.fills.c.address, S.fills.c.coin, S.fills.c.time_ms, S.fills.c.px, S.fills.c.sz, S.fills.c.side
+                ).where(S.fills.c.day == day)
+            ).all()
+        for a, coin, t, px, sz, side in rows:
+            key = (str(a).lower(), str(coin), int(t) // 1000, float(px), float(sz), str(side))
+            out[key] = out.get(key, 0) + 1
+        return out
+
     def put_file(self, day: str, sha256: str, fills: int, **fields: Any) -> None:
         with self._engine.begin() as c:
             c.execute(delete(S.builder_files).where(S.builder_files.c.day == day))
