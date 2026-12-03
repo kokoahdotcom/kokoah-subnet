@@ -106,7 +106,8 @@ uv run kokoah-subnet miner show --network finney --netuid 39
 Your hotkey should appear with your address and a valid signature.
 
 A link counts for every day scored after it is accepted. From 2026-12-03 a day is scored at 01:00 UTC (until then, a
-few hours after it ends), so a link made today covers all of today's trades, including those made before you linked.
+few hours after it ends), so a link made today covers all of today's trades, including those made before you linked
+(those from before validators began recording your account are checked one by one, within the limits in section 5).
 Trade from the linked account itself: a sub-account's or a vault's trades are its own, not the linked account's. Days
 scored before your link was accepted never pay.
 
@@ -139,6 +140,19 @@ is short, day after day) are detected. When mirrored positions are more than a q
 loses that share of its credit; above half, both accounts also lose their skill standing for 30 days and are
 reported. If your own trades are more than a quarter of a coin's volume on a day, that day's profit does not count
 for skill, but a loss does (its fees still count).
+
+**How each fill is checked.** Hyperliquid's fill history does not show the builder code, so every validator records
+your linked account's own transactions through the day (it reads them every one to five minutes, more often the more
+you trade) and traces each fill back to the order that placed it. To have every fill counted:
+
+- send at most **30,000 orders a UTC day** from one account (each order of a batch and each modify counts; cancels do
+  not);
+- stay under **300 transactions in any five minutes**, cancels and failed orders included: Hyperliquid lists only an
+  account's latest 300, so a bigger burst can slip past a read;
+- give every resting order its own client order id (`cloid`), never reused: a fill is traced through it at no cost.
+
+A fill the record does not cover is looked up one by one: a taker fill by its own transaction (at most 100 a day per
+account), any other fill by its order (at most 200 orders a day per account). Beyond those, it does not count.
 
 ## 6. Qualify and stay eligible
 
