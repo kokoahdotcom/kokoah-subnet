@@ -107,7 +107,8 @@ Your hotkey should appear with your address and a valid signature.
 
 A link counts for every day scored after it is accepted. From 2026-12-03 a day is scored at 01:00 UTC (until then, a
 few hours after it ends), so a link made today covers all of today's trades, including those made before you linked
-(those from before validators began recording your account are checked one by one, within the limits in section 5).
+(validators start recording your account within about ten minutes of your published link and see its latest 300
+transactions from before; an older order counts only if it filled at once, as section 5 explains).
 Trade from the linked account itself: a sub-account's or a vault's trades are its own, not the linked account's. Days
 scored before your link was accepted never pay.
 
@@ -147,12 +148,16 @@ you trade) and traces each fill back to the order that placed it. To have every 
 
 - send at most **30,000 orders a UTC day** from one account (each order of a batch and each modify counts; cancels do
   not);
-- stay under **300 transactions in any five minutes**, cancels and failed orders included: Hyperliquid lists only an
-  account's latest 300, so a bigger burst can slip past a read;
-- give every resting order its own client order id (`cloid`), never reused: a fill is traced through it at no cost.
+- avoid sudden bursts: Hyperliquid lists only an account's latest 300 transactions (cancels and failed orders
+  included), and a validator reads an account at the pace it has been trading, about every five minutes when quiet
+  and about once a minute when busy. **Under 300 transactions in any ten minutes** is always safe;
+- give every resting order its own client order id (`cloid`), never reused, and edit it by that id, not by its order
+  id: its fills are then traced at no cost.
 
-A fill the record does not cover is looked up one by one: a taker fill by its own transaction (at most 100 a day per
-account), any other fill by its order (at most 200 orders a day per account). Beyond those, it does not count.
+An order that slipped past the record counts only if it filled at once (a taker fill): its own transaction is looked
+up, at most 100 a day per account. A resting order placed unseen never counts. Some recorded orders need a lookup of
+the order itself (one without a client order id, or one edited by its order id), at most 200 orders a day per account.
+Beyond those, a fill does not count.
 
 ## 6. Qualify and stay eligible
 
