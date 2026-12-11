@@ -112,6 +112,10 @@ def test_every_action_matches_the_official_sdk(net: str, monkeypatch: pytest.Mon
     signed = MASTER.sign_message(encode_defunct(text=withdraw_message(h.address, "100.5", t)))
     h.withdraw("100.5", t, "0x" + bytes(signed.signature).hex())
     h.fund_perps()
+    stop = {"coin": "BTC", "is_buy": False, "sz": 0.00015, "limit_px": 80500.0, "reduce_only": True}
+    stop["order_type"] = {"trigger": {"triggerPx": 81000.0, "isMarket": True, "tpsl": "sl"}}
+    limit = {"coin": "BTC", "is_buy": True, "sz": 0.0002, "limit_px": 80100.0}
+    h.call("modify", {"modifies": [{"cloid": "0x6b6f0603eb18dfb05fef6732c0441111", **stop}, {"oid": 123456, **limit}]})
     expected = VECTORS[net]
     assert len(posted) == len(expected)
     for sent, want in zip(posted, expected, strict=True):

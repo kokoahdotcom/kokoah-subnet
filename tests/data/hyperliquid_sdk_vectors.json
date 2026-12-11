@@ -224,6 +224,54 @@
      "s": "0x5815b4f2100a45530ed85e529ba650e04134dc437fe1f60d519ed88ae7a87c68",
      "v": 28
     }
+   },
+   {
+    "name": "batchModify (stop by cloid, limit by oid)",
+    "action": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": "0x6b6f0603eb18dfb05fef6732c0441111",
+       "order": {
+        "a": 0,
+        "b": false,
+        "p": "80500",
+        "s": "0.00015",
+        "r": true,
+        "t": {
+         "trigger": {
+          "isMarket": true,
+          "triggerPx": "81000",
+          "tpsl": "sl"
+         }
+        },
+        "c": "0x6b6f0603eb18dfb05fef6732c0442bed"
+       }
+      },
+      {
+       "oid": 123456,
+       "order": {
+        "a": 0,
+        "b": true,
+        "p": "80100",
+        "s": "0.0002",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        },
+        "c": "0x6b6f0603eb18dfb05fef6732c0442bed"
+       }
+      }
+     ]
+    },
+    "nonce": 1792700000000,
+    "signature": {
+     "r": "0xe953fef4097c4f78f5b86020d680154d7a2a3311aed0fe642211719ebc000c23",
+     "s": "0x57946227e602c83e973c65d6543a448580dfd3ff24507101253c4e55895e035f",
+     "v": 28
+    }
    }
   ],
   "testnet": [
@@ -448,6 +496,54 @@
      "r": "0xc0296ad4b318a3801d28c4b884396a845fa49da5aeaf63a36460671ee13e098a",
      "s": "0x758bd347f2d0d77d342d6e8b02afe04ad652efb49da8a0d41754909afbfb7eec",
      "v": 28
+    }
+   },
+   {
+    "name": "batchModify (stop by cloid, limit by oid)",
+    "action": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": "0x6b6f0603eb18dfb05fef6732c0441111",
+       "order": {
+        "a": 0,
+        "b": false,
+        "p": "80500",
+        "s": "0.00015",
+        "r": true,
+        "t": {
+         "trigger": {
+          "isMarket": true,
+          "triggerPx": "81000",
+          "tpsl": "sl"
+         }
+        },
+        "c": "0x6b6f0603eb18dfb05fef6732c0442bed"
+       }
+      },
+      {
+       "oid": 123456,
+       "order": {
+        "a": 0,
+        "b": true,
+        "p": "80100",
+        "s": "0.0002",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        },
+        "c": "0x6b6f0603eb18dfb05fef6732c0442bed"
+       }
+      }
+     ]
+    },
+    "nonce": 1792700000000,
+    "signature": {
+     "r": "0x654fdad9e341bdcd900eaacf508dc521e7da8e00d0d1e04fcf0652ef2583eda2",
+     "s": "0x769af15795235fe26cbb84e48a70bbab74626de25ddf882df7cb650785d454d6",
+     "v": 27
     }
    }
   ]

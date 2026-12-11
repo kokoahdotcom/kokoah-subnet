@@ -82,7 +82,7 @@ def test_off_market_prices_and_unoffered_methods_are_refused(setup: Any) -> None
     h, fake, _, _ = setup
     with pytest.raises(ValueError, match="from the mid"):
         h.call("order", {"orders": [{"coin": "BTC", "is_buy": True, "sz": 1, "limit_px": 120000}]})
-    for method in ("withdraw", "modify", "twap_order", "approve_agent", "__class__", "_l1"):
+    for method in ("withdraw", "batchModify", "twap_order", "approve_agent", "__class__", "_l1", "_wire"):
         with pytest.raises(ValueError, match="not offered"):
             h.call(method, {})
     with pytest.raises(ValueError, match="unknown perpetual"):
@@ -279,6 +279,62 @@ def test_triggers_are_banded_where_they_execute(setup: Any) -> None:
     assert len(fake.posted) == 4
     fired = harness_module.trigger_fired
     assert fired(True, "sl", 100000, 100000) and fired(False, "tp", 100000, 100000)  # at the trigger: it fires
+
+
+def test_a_modify_changes_orders_in_place_and_keeps_their_builder_code(setup: Any) -> None:
+    """Moving a long's stop-loss and repricing a limit order: one batch modify, signed by the account, naming each
+    order by its client order id or order id, with no builder field (the order keeps the one it was placed with) and
+    a fresh client order id with the agent marker."""
+    h, fake, _, _ = setup
+    placed = "0x6B6F0603" + "ab" * 12
+    stop = {"coin": "BTC", "is_buy": False, "sz": 0.01, "limit_px": 89000, "reduce_only": True}
+    stop["order_type"] = {"trigger": {"triggerPx": 90000, "isMarket": True, "tpsl": "sl"}}
+    out = h.call(
+        "modify",
+        {
+            "modifies": [
+                {"cloid": placed, **stop},
+                {"oid": 7, "coin": "BTC", "is_buy": True, "sz": 0.02, "limit_px": 99500},
+            ]
+        },
+    )
+    sent = fake.posted[-1]
+    action = sent["action"]
+    assert action["type"] == "batchModify" and "builder" not in action
+    first, second = action["modifies"]
+    assert first["oid"] == placed.lower() and second["oid"] == 7
+    assert first["order"]["t"] == {"trigger": {"isMarket": True, "triggerPx": "90000", "tpsl": "sl"}}
+    assert first["order"]["r"] is True and first["order"]["p"] == "89000"
+    assert second["order"]["t"] == {"limit": {"tif": "Gtc"}} and second["order"]["s"] == "0.02"
+    for m in (first, second):
+        assert m["order"]["c"].startswith("0x6b6f0603" + CODE[:16]) and len(m["order"]["c"]) == 34
+    assert out["cloids"] == [first["order"]["c"], second["order"]["c"]] and first["order"]["c"] != placed.lower()
+    assert recover_l1_signer(action, sent["signature"], None, sent["nonce"], None, True) == h.address
+
+
+def test_a_modify_is_checked_like_a_new_order_and_names_one_order(setup: Any) -> None:
+    h, fake, _, _ = setup
+    limit = {"coin": "BTC", "is_buy": True, "sz": 0.01, "limit_px": 100500}
+    with pytest.raises(ValueError, match="from the mid"):
+        h.call("modify", {"modifies": [{"oid": 7, **limit, "limit_px": 120000}]})
+    stop = {**limit, "is_buy": False, "limit_px": 70000}
+    stop["order_type"] = {"trigger": {"triggerPx": 80000, "isMarket": True, "tpsl": "sl"}}
+    with pytest.raises(ValueError, match="from its trigger"):
+        h.call("modify", {"modifies": [{"oid": 7, **stop}]})
+    with pytest.raises(ValueError, match="unknown perpetual"):
+        h.call("modify", {"modifies": [{"oid": 7, **limit, "coin": "PURR/USDC"}]})
+    for ref in ({}, {"oid": 7, "cloid": "0x" + "ab" * 16}):
+        with pytest.raises(ValueError, match="one of them"):
+            h.call("modify", {"modifies": [{**ref, **limit}]})
+    for cloid in ("0x" + "ab" * 15, "ab" * 17, "0x" + "zz" * 16, 7):
+        with pytest.raises(ValueError, match="not a client order id"):
+            h.call("modify", {"modifies": [{"cloid": cloid, **limit}]})
+    for oid in (-1, True, "7", 7.0):
+        with pytest.raises(ValueError, match="not an order id"):
+            h.call("modify", {"modifies": [{"oid": oid, **limit}]})
+    with pytest.raises(ValueError, match="no modifies"):
+        h.call("modify", {"modifies": []})
+    assert not fake.posted
 
 
 def test_signed_requests_read_the_signature_with_or_without_0x(setup: Any) -> None:
