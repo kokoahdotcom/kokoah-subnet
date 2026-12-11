@@ -5,13 +5,16 @@ the account, so every action on it comes from here. It offers the miner's agent 
 Unix socket (the agent has no other way out, see `sandbox.py`) and the outside world a small public interface.
 
 To the agent (Unix socket, `agent_app`):
-  POST /call {method, params}: `order` (one or more limit or trigger orders), `cancel`, `cancel_by_cloid`,
-      `update_leverage`, `update_isolated_margin`, `schedule_cancel`. Kokoah's builder code is attached to every
-      order; the order id carries Kokoah's agent marker. An order that executes now (a limit order, or a trigger
-      already past its trigger price) is refused when priced more than `price_band` from the mid; a trigger that has
-      not fired yet rests wherever it is placed, and its limit price must be within `price_band` of its trigger.
-      Not offered: modify (its builder handling is unverified), TWAP and trailing stops (no builder field),
-      withdrawals, transfers and approvals.
+  POST /call {method, params}: `order` (one or more limit or trigger orders), `modify` (change resting orders in
+      place, by client order id or order id), `cancel`, `cancel_by_cloid`, `update_leverage`,
+      `update_isolated_margin`, `schedule_cancel`. Kokoah's builder code is attached to every order, and a modified
+      order keeps it (a modify names no builder; on the exchange's record, fills of orders changed that way pay
+      Kokoah's fee); every order and modify gets a client order id with Kokoah's agent marker. An order that
+      executes now (a limit order, or a trigger already past its trigger price) is refused when priced more than
+      `price_band` from the mid; a trigger that has not fired yet rests wherever it is placed, and its limit price
+      must be within `price_band` of its trigger. Modifies are checked the same way. Not offered: TWAP and
+      trailing stops (no builder field; an agent trails a stop by modifying it), withdrawals, transfers and
+      approvals.
   POST /info {request}: read-only exchange data. Account queries are answered for this account only.
   GET /address.
 
@@ -77,7 +80,7 @@ ACCOUNT_INFO = frozenset(
     }
 )
 AGENT_METHODS = frozenset(
-    {"order", "cancel", "cancel_by_cloid", "update_leverage", "update_isolated_margin", "schedule_cancel"}
+    {"order", "modify", "cancel", "cancel_by_cloid", "update_leverage", "update_isolated_margin", "schedule_cancel"}
 )
 SIGNED_REQUEST_WINDOW_MS = 300_000
 STOP_WAIT_S = 90.0  # how long a stop waits for the agent's calls under way (each exchange request times out at 20 s)
@@ -208,6 +211,55 @@ class Harness:
         if abs(px / reference - 1) > self.config.price_band:
             raise ValueError(f"price {px} is more than {self.config.price_band:.0%} from {what} {reference}")
 
+    def _wire(self, o: dict[str, Any], mids: dict[str, Any]) -> dict[str, Any]:
+        """One order's wire form, checked: a known main perpetual, a finite size, a known type and time in force, and
+        a price within the band of where it executes (the mid, or a resting trigger's own trigger price). It gets a
+        fresh client order id with Kokoah's agent marker."""
+        coin = str(o["coin"])
+        asset, _ = self.asset(coin)
+        px = float(o["limit_px"])
+        is_buy = bool(o["is_buy"])
+        mid = float(mids.get(coin, 0) or 0)
+        if mid <= 0:
+            raise ValueError(f"no mid price for {coin}")
+        order_type = o.get("order_type") or {"limit": {"tif": "Gtc"}}
+        if "limit" in order_type:
+            tif = order_type["limit"].get("tif", "Gtc")
+            if tif not in ("Gtc", "Ioc", "Alo"):
+                raise ValueError(f"unknown time in force {tif}")
+            self._check_price(px, mid, "the mid")
+            t: dict[str, Any] = {"limit": {"tif": tif}}
+        elif "trigger" in order_type:
+            trig = order_type["trigger"]
+            trigger_px = float(trig["triggerPx"])
+            if not trigger_px > 0:
+                raise ValueError(f"bad trigger price {trig['triggerPx']}")
+            tpsl = trig.get("tpsl")
+            if tpsl not in ("tp", "sl"):  # it picks the trigger's direction: never guessed
+                raise ValueError(f"tpsl must be tp or sl, not {tpsl!r}")
+            if trigger_fired(is_buy, tpsl, trigger_px, mid):  # it executes now: banded like a limit order
+                self._check_price(px, mid, "the mid")
+            else:  # it rests until the market reaches its trigger, then executes at its limit price
+                self._check_price(px, trigger_px, "its trigger")
+            t = {
+                "trigger": {
+                    "isMarket": bool(trig.get("isMarket", False)),
+                    "triggerPx": float_to_wire(trigger_px),
+                    "tpsl": tpsl,
+                }
+            }
+        else:
+            raise ValueError("order_type must be limit or trigger")
+        return {
+            "a": asset,
+            "b": is_buy,
+            "p": float_to_wire(px),
+            "s": float_to_wire(float(o["sz"])),
+            "r": bool(o.get("reduce_only", False)),
+            "t": t,
+            "c": self.new_cloid(),
+        }
+
     def order(self, orders: list[dict[str, Any]], grouping: str = "na") -> Any:
         if not orders:
             raise ValueError("no orders")
@@ -222,57 +274,7 @@ class Harness:
                     f"Kokoah's builder fee is not approved yet (an account needs a deposit first): {str(said)[:200]}"
                 )
         mids = self.info({"type": "allMids"})
-        wires = []
-        cloids = []
-        for o in orders:
-            coin = str(o["coin"])
-            asset, _ = self.asset(coin)
-            px = float(o["limit_px"])
-            is_buy = bool(o["is_buy"])
-            mid = float(mids.get(coin, 0) or 0)
-            if mid <= 0:
-                raise ValueError(f"no mid price for {coin}")
-            order_type = o.get("order_type") or {"limit": {"tif": "Gtc"}}
-            if "limit" in order_type:
-                tif = order_type["limit"].get("tif", "Gtc")
-                if tif not in ("Gtc", "Ioc", "Alo"):
-                    raise ValueError(f"unknown time in force {tif}")
-                self._check_price(px, mid, "the mid")
-                t: dict[str, Any] = {"limit": {"tif": tif}}
-            elif "trigger" in order_type:
-                trig = order_type["trigger"]
-                trigger_px = float(trig["triggerPx"])
-                if not trigger_px > 0:
-                    raise ValueError(f"bad trigger price {trig['triggerPx']}")
-                tpsl = trig.get("tpsl")
-                if tpsl not in ("tp", "sl"):  # it picks the trigger's direction: never guessed
-                    raise ValueError(f"tpsl must be tp or sl, not {tpsl!r}")
-                if trigger_fired(is_buy, tpsl, trigger_px, mid):  # it executes now: banded like a limit order
-                    self._check_price(px, mid, "the mid")
-                else:  # it rests until the market reaches its trigger, then executes at its limit price
-                    self._check_price(px, trigger_px, "its trigger")
-                t = {
-                    "trigger": {
-                        "isMarket": bool(trig.get("isMarket", False)),
-                        "triggerPx": float_to_wire(trigger_px),
-                        "tpsl": tpsl,
-                    }
-                }
-            else:
-                raise ValueError("order_type must be limit or trigger")
-            cloid = self.new_cloid()
-            cloids.append(cloid)
-            wires.append(
-                {
-                    "a": asset,
-                    "b": is_buy,
-                    "p": float_to_wire(px),
-                    "s": float_to_wire(float(o["sz"])),
-                    "r": bool(o.get("reduce_only", False)),
-                    "t": t,
-                    "c": cloid,
-                }
-            )
+        wires = [self._wire(o, mids) for o in orders]
         if grouping not in ("na", "normalTpsl", "positionTpsl"):
             raise ValueError("unknown grouping")
         action = {
@@ -281,7 +283,20 @@ class Harness:
             "grouping": grouping,
             "builder": {"b": self.config.builder.lower(), "f": self.config.builder_fee_tenths_bps},
         }
-        return {"cloids": cloids, "response": self._l1(action)}
+        return {"cloids": [w["c"] for w in wires], "response": self._l1(action)}
+
+    def modify(self, modifies: list[dict[str, Any]]) -> Any:
+        """Change resting orders in place, for example move a stop-loss or a take-profit: each names its order by
+        `cloid` (the id `order` returned) or by `oid`, with the order's new form, checked like a new order, and
+        gets a fresh client order id with the agent marker. A modify names no builder: the order keeps the builder
+        code it was placed with (every fill of a modified order pays Kokoah's fee, as on the exchange's record)."""
+        if not modifies:
+            raise ValueError("no modifies")
+        mids = self.info({"type": "allMids"})
+        refs = [_order_ref(m) for m in modifies]
+        wires = [self._wire(m, mids) for m in modifies]
+        action = {"type": "batchModify", "modifies": [{"oid": r, "order": w} for r, w in zip(refs, wires, strict=True)]}
+        return {"cloids": [w["c"] for w in wires], "response": self._l1(action)}
 
     def cancel(self, coin: str, oid: int) -> Any:
         return self._l1({"type": "cancel", "cancels": [{"a": self.asset(coin)[0], "o": int(oid)}]})
@@ -312,6 +327,7 @@ class Harness:
             raise ValueError(f"method not offered: {method}")
         handlers: dict[str, Callable[..., Any]] = {
             "order": self.order,
+            "modify": self.modify,
             "cancel": self.cancel,
             "cancel_by_cloid": self.cancel_by_cloid,
             "update_leverage": self.update_leverage,
@@ -412,6 +428,24 @@ class Harness:
             "network": "mainnet" if self.config.mainnet else "testnet",
             "started_at": self.started_at,
         }
+
+
+def _order_ref(m: dict[str, Any]) -> int | str:
+    """The order a modify changes: its client order id (`cloid`, 0x and 32 hex digits) or its order id (`oid`, a
+    whole number), exactly one of them."""
+    if not isinstance(m, dict):
+        raise ValueError("each modify is an object naming its order and its new form")
+    cloid, oid = m.get("cloid"), m.get("oid")
+    if (cloid is None) == (oid is None):
+        raise ValueError("name the order by cloid or by oid, one of them")
+    if cloid is not None:
+        c = str(cloid).lower()
+        if len(c) != 34 or not c.startswith("0x") or any(ch not in "0123456789abcdef" for ch in c[2:]):
+            raise ValueError(f"not a client order id: {cloid!r}")
+        return c
+    if isinstance(oid, bool) or not isinstance(oid, int) or oid < 0:
+        raise ValueError(f"not an order id: {oid!r}")
+    return oid
 
 
 def trigger_fired(is_buy: bool, tpsl: str, trigger_px: float, price: float) -> bool:

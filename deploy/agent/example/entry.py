@@ -2,7 +2,7 @@
 
 The agent runs with no network at all. Everything goes through the harness's Unix socket (KOKOAH_AGENT_SOCKET):
   POST /info {"request": {...}}           read-only exchange data (account queries answer for this account)
-  POST /call {"method": ..., "params": ...} order, cancel, cancel_by_cloid, update_leverage,
+  POST /call {"method": ..., "params": ...} order, modify, cancel, cancel_by_cloid, update_leverage,
                                             update_isolated_margin, schedule_cancel
 Orders: {"coin": "BTC", "is_buy": true, "sz": 0.001, "limit_px": 100000,
          "order_type": {"limit": {"tif": "Gtc"}}, "reduce_only": false}
