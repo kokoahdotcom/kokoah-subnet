@@ -588,12 +588,14 @@ started from Kokoah's published harness image. The harness (`src/kokoah_subnet/a
   import path, is set only as the agent's program starts: nothing in the bundle runs before the sandbox is in place.
   The agent's only way out is the harness's Unix socket, and it cannot ask the machine for an attestation token; the
   harness starts it only after a probe, run exactly as the agent, sees nothing there.
-- **Offers the agent a narrow interface**: orders (limit and trigger), cancels, leverage, isolated margin and a
-  scheduled cancel; read-only exchange data, account queries answered for this account only. Kokoah's builder code
-  is attached to every order and the order id carries Kokoah's agent marker (`0x6b6f0603…`). An order that executes
-  now (a limit order, or a trigger order already past its trigger price) is refused when priced more than 5% from
-  the mid; a trigger order that has not fired yet rests at any trigger price, and its limit price must be within 5%
-  of its trigger price. Not offered: modify, TWAP, trailing stops, withdrawals, transfers, approvals.
+- **Offers the agent a narrow interface**: orders (limit and trigger), modifies of resting orders, cancels,
+  leverage, isolated margin and a scheduled cancel; read-only exchange data, account queries answered for this
+  account only. Kokoah's builder code is attached to every order, and a modified order keeps it (a modify names no
+  builder); every order and modify carries Kokoah's agent marker in its order id (`0x6b6f0603…`). An order that
+  executes now (a limit order, or a trigger order already past its trigger price) is refused when priced more than 5%
+  from the mid; a trigger order that has not fired yet rests at any trigger price, and its limit price must be within
+  5% of its trigger price; a modify is checked the same way. Not offered: TWAP, trailing stop orders, withdrawals,
+  transfers, approvals.
 - **Withdraws only to the miner's own address**, and only on a request signed by it.
 
 **Submission.** The miner packages the code reproducibly (`kokoah-subnet agent package`, an `entry.py` and any
