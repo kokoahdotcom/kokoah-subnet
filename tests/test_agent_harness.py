@@ -334,6 +334,11 @@ def test_a_modify_is_checked_like_a_new_order_and_names_one_order(setup: Any) ->
             h.call("modify", {"modifies": [{"oid": oid, **limit}]})
     with pytest.raises(ValueError, match="no modifies"):
         h.call("modify", {"modifies": []})
+    for entry in (1, "0x" + "ab" * 16, None, [limit]):
+        with pytest.raises(ValueError, match="each modify is an object"):
+            h.call("modify", {"modifies": [entry]})
+    answer = TestClient(agent_app(h)).post("/call", json={"method": "modify", "params": {"modifies": [1]}})
+    assert answer.status_code == 200 and answer.json()["ok"] is False
     assert not fake.posted
 
 

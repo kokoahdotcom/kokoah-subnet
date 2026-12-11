@@ -433,6 +433,8 @@ class Harness:
 def _order_ref(m: dict[str, Any]) -> int | str:
     """The order a modify changes: its client order id (`cloid`, 0x and 32 hex digits) or its order id (`oid`, a
     whole number), exactly one of them."""
+    if not isinstance(m, dict):
+        raise ValueError("each modify is an object naming its order and its new form")
     cloid, oid = m.get("cloid"), m.get("oid")
     if (cloid is None) == (oid is None):
         raise ValueError("name the order by cloid or by oid, one of them")
