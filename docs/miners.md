@@ -119,6 +119,14 @@ them). Kokoah attaches its builder code to every order, and Hyperliquid charges 
 notional** on every perpetual fill, maker or taker, and on every spot sell (a spot buy pays no builder fee). That fee
 is what the volume reward measures.
 
+**Trading from your own code.** A bot can trade through Hyperliquid's API directly from your linked account (or an
+API wallet approved by it), including stop-losses and take-profits (trigger orders) and moving them with modify. Once,
+from the linked account itself, approve the builder fee (`approveBuilderFee`, builder
+`0x43ccc0618e4358494f87a4b8699230203dc4ab67`, maximum fee `0.045%`); then put
+`"builder": {"b": "0x43ccc0618e4358494f87a4b8699230203dc4ab67", "f": 45}` on every order action. An order without it
+earns nothing. A modified order keeps the builder code it was placed with. Mind the limits in "How each fill is
+checked" below. To trade from a sealed machine that validators verify as an agent, see the [agent guide](agents.md).
+
 **What counts:** every perpetual fill of your linked address that carries Kokoah's builder code, and from
 27 November 2026 every spot fill that carries it. Spot fills earn in the volume reward and count toward your
 qualifying trades; the skill reward reads your perpetual trades and your returns only, and a spot token's price never
