@@ -109,7 +109,7 @@ class Params:
     swap_score_cash_outs: bool = True  # sales of TAO or alpha score like purchases
     swap_emission_per_scored_usd: float = 2.0  # the emission, in USD, a scored USD earns
     swap_fee_bps: int = 75  # Kokoah Swap's fee: a trade that paid less scores nothing
-    # a trade counts on the UTC day of its Bittensor lock, only when every leg completed within this many hours after
+    # a trade counts on the UTC day of its outside lock, only when every leg completed within this many hours after
     # that day ends. A swap day is paid with the next day: its list, additions and checks are read when that day is
     # scored, so the traders' day keeps its hour and never waits for the swap side
     swap_settle_hours: float = 2.0

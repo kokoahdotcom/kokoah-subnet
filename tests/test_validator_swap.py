@@ -325,7 +325,7 @@ async def test_a_coin_that_is_not_scored_and_a_fee_not_paid() -> None:
 async def test_the_day_and_the_settlement_window() -> None:
     fake = Fake()
     other_day = await check(fake, trade(fake, at=86_400 + 60))
-    assert other_day.trade.reason == "the Bittensor lock is not in this day"
+    assert other_day.trade.reason == "the outside lock is not in this day"
     late = await check(fake, trade(fake, at=86_000, settle=3 * 3600))
     assert late.trade.reason is not None and "after the day" in late.trade.reason
     just = await check(fake, trade(fake, at=86_000, settle=3600))
@@ -495,15 +495,39 @@ NEXT_DAY = "2026-12-21"
 
 
 @pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
-async def test_a_trade_across_midnight_scores_on_neither_day(kind: str) -> None:
-    # one outside lock and its one fee: paired with a Bittensor lock on another day it could otherwise count on both
-    # days (two Bittensor locks under one hash, or one lock in two roles); both locks must be in the scored day
+async def test_a_trade_across_midnight_counts_once_on_its_outside_locks_day(kind: str) -> None:
+    """A trade belongs to the day of its outside lock (the lock that pays the fee), wherever its Bittensor lock is."""
     fake = Fake()
-    e = trade(fake, kind=kind, at=86_400 - 6, delay=30)
+    # the customer's lock 6 s before midnight, the filler's after it
+    e = trade(fake, kind=kind, out=3, at=86_400 - 6, delay=30)
     first = await check(fake, e)
     second = await S.Checker(DEP, fake, ON, NEXT_DAY).check(e, SEATS)
-    reasons = {first.trade.reason, second.trade.reason}
-    assert reasons == {"the outside lock is not in this day", "the Bittensor lock is not in this day"}
+    outside_day_is_first = kind == "pay_in"  # the customer's lock is the outside one in a pay-in
+    scored, other = (first, second) if outside_day_is_first else (second, first)
+    assert scored.trade.reason is None and trade_score(scored.trade, ON) > 0
+    assert other.trade.reason == "the outside lock is not in this day"
+
+
+async def test_one_outside_lock_with_bittensor_locks_on_two_days_counts_once() -> None:
+    """One outside lock and its one fee, paired with a second Bittensor lock under the same hash after midnight: both
+    pairings belong to the outside lock's day, where the lock counts once, and to no other day."""
+    fake = Fake()
+    e = trade(fake, out=3, at=86_400 - 30, delay=12)  # a pay-in: the customer's outside lock 30 s before midnight
+    late = trade(fake, out=3, at=86_400, delay=5)  # another Bittensor lock, 5 s after midnight
+    lock_r = fake.receipts[("base", e.lock_tx)]
+    late_lock = fake.receipts[(S.BITTENSOR, late.bittensor_lock_tx)]
+    # the second Bittensor lock under the first trade's hash
+    data = bytes.fromhex(late_lock["logs"][0]["data"][2:])
+    late_lock["logs"][0]["data"] = "0x" + (data[:64] + bytes.fromhex(e.trade_id[2:]) + data[96:]).hex()
+    reused = replace(e, bittensor_lock_tx=late.bittensor_lock_tx, bittensor_deliver_tx=late.bittensor_deliver_tx)
+    assert lock_r is fake.receipts[("base", reused.lock_tx)]
+    day_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e, reused], SEATS)
+    next_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, NEXT_DAY), [e, reused], SEATS)
+    paid = [t for t in day_trades + next_trades if t.reason is None]
+    alone = await S.Checker(DEP, fake, ON, DAY).check(reused, SEATS)
+    assert alone.trade.reason is None  # the second pairing is a complete trade on its own
+    assert len(paid) == 1 and day_trades[0].reason is None and day_trades[1].reason == "already counted"
+    assert {t.reason for t in next_trades} == {"the outside lock is not in this day"}
 
 
 async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_never_holds_the_day() -> None:

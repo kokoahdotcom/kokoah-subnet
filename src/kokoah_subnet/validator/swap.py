@@ -700,11 +700,9 @@ class Checker:
             outside_lock_id=out_id, bittensor_lock_id=bt_id, kind_on_bittensor=kind, netuid=int(netuid),
             outside_block=lock.block, bittensor_block=bt.block, amount=str(amount), delivered=str(got_amount),
         )  # fmt: skip
-        # the day and the settlement window
-        if not self.start_s <= bt.ts < self.end_s:
-            raise Unscored("the Bittensor lock is not in this day")
-        # the outside lock too: a lock, and the one fee it paid, then count on one day only (a trade whose locks are
-        # on both sides of midnight does not score)
+        # the day and the settlement window: a trade belongs to the UTC day of its outside lock, the lock that pays the
+        # fee, so one fee counts on one day only (each lock counts once in a day); its Bittensor lock may fall on
+        # either side of midnight
         if not self.start_s <= lock.ts < self.end_s:
             raise Unscored("the outside lock is not in this day")
         if max(claim.ts, dl.ts) > self.settle_s:
