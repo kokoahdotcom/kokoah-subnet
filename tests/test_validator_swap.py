@@ -775,6 +775,56 @@ async def test_a_chain_that_stops_answering_is_not_asked_again_in_the_run(failur
             assert "base" not in reader.down and len(asked) > before
 
 
+async def test_a_dead_endpoint_is_asked_after_the_others_and_never_holds_every_read() -> None:
+    """An endpoint that gave no answer at all is asked last from then on (still asked when the others fail), so its
+    retries are spent once, not on every read; it moves back to its place once it answers."""
+    a, b = "https://a.example/", "https://b.example/"
+    asked: list[str] = []
+    b_up = [True]
+    a_up = [False]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        url, body = str(request.url), json.loads(request.content)
+        asked.append(url)
+        if (url == a and not a_up[0]) or (url == b and not b_up[0]):
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x01"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        rpc = Rpc("base", [a, b], http, min_interval_s=0, attempts=3, backoff_s=0)
+        for _ in range(10):
+            assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
+        assert asked.count(a) == 3 and asked.count(b) == 10  # a's three tries, once
+        asked.clear()
+        b_up[0], a_up[0] = False, True  # b dies, a comes back: a is still asked when b fails
+        assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
+        assert asked == [b] * 3 + [a]
+        asked.clear()
+        assert await rpc.call("eth_call", [{}, "latest"]) == "0x01" and asked == [a]
+
+
+async def test_a_refused_call_is_an_answer_and_resets_the_silent_count() -> None:
+    """Silent, silent, refused, silent: the chain answered in between, so it is not marked down."""
+    script = ["silent", "silent", "refused", "silent"]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if script[0] == "silent":
+            raise httpx.ConnectError("no route", request=request)
+        error = {"code": -32603, "message": 'evm error: Other("SubnetNotExists")'}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": error})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        for r in reader.rpcs.values():
+            r.attempts, r.backoff_s = 1, 0
+        while script:
+            with pytest.raises((ReadError, Reverted)):
+                await reader._call("base", "eth_call", [{}, "latest"])
+            script.pop(0)
+        assert "base" not in reader.down
+
+
 async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:
     import struct
 

@@ -53,6 +53,7 @@ class Rpc:
         self.chain_id = chain_id
         self._chain_ok: set[str] = set()
         self._chain_wrong: dict[str, str] = {}
+        self._quiet: set[str] = set()  # endpoints whose last read got no answer at all: asked last
         self._last: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
@@ -138,20 +139,32 @@ class Rpc:
         """The first endpoint's answer, the next endpoint when one gives up or (with `valid`) gives a malformed
         answer. With `confirm_null`, a null answer is asked of every other endpoint too, and is returned only when
         every endpoint of the right chain answered null: a null beside an endpoint that failed is a ReadError (tried
-        again later). An endpoint of another chain is not one of the chain's endpoints."""
+        again later). An endpoint of another chain is not one of the chain's endpoints. An endpoint whose last read
+        got no answer at all is asked after the others (still asked when they fail), so a dead endpoint costs its
+        retries once, not on every read; the order never changes what is returned."""
         errors: list[str] = []
         skipped: list[str] = []
         nulls = failed = 0
-        for url in self.urls:
+        order = [u for u in self.urls if u not in self._quiet] + [u for u in self.urls if u in self._quiet]
+        for url in order:
             try:
                 result = await self._once(url, method, params)
             except WrongChain as exc:
                 skipped.append(str(exc))
                 continue
+            except NoResponse as exc:
+                errors.append(str(exc))
+                failed += 1
+                self._quiet.add(url)
+                continue
             except ReadError as exc:
                 errors.append(str(exc))
-                failed += isinstance(exc, NoResponse)
+                self._quiet.discard(url)
                 continue
+            except Reverted:
+                self._quiet.discard(url)
+                raise
+            self._quiet.discard(url)
             if result is None and confirm_null:
                 nulls += 1
                 continue

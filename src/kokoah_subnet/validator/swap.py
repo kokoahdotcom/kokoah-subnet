@@ -375,7 +375,7 @@ class ChainReader:
             if self._silent[chain] >= DOWN_AFTER:
                 self.down[chain] = str(exc)
             raise
-        except ReadError:
+        except Exception:  # an answer, even a refusal (Reverted) or a limit: the chain is there
             self._silent[chain] = 0
             raise
         self._silent[chain] = 0
