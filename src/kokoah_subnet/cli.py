@@ -224,6 +224,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("KOKOAH_AGENT_SERVICE", ""),
         help="the owner's agent service URL (its released list); without it no account counts as an agent",
     )
+    vrun.add_argument(
+        "--swap-deployment",
+        default=os.environ.get("KOKOAH_SWAP_DEPLOYMENT", ""),
+        help="a Kokoah Swap deployment file to read instead of the release's (test networks)",
+    )
+    vrun.add_argument(
+        "--swap-from",
+        default="",
+        help="test networks only: switch the swap track on from this day (YYYY-MM-DD); a release does it on mainnet",
+    )
     owner = sub.add_parser("owner", help="operator tools")
     osub = owner.add_subparsers(dest="owner_command", required=True)
     ocommit = osub.add_parser("commit-file", help="commit the day's builder file hash from the owner hotkey")
@@ -381,6 +391,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _validator(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from kokoah_subnet.mechanism import DEFAULT
     from kokoah_subnet.validator.collect import ValidatorConfig
 
     if args.validator_command == "run":
@@ -405,9 +418,16 @@ def _validator(args: argparse.Namespace) -> int:
             poll_s=args.poll_seconds,
             db_url=args.db_url or os.environ.get("KOKOAH_SUBNET_DB_URL", ""),
             agent_service=args.agent_service,
+            swap_deployment=args.swap_deployment,
             watch=args.watch,
         )
-        asyncio.run(run(cfg, once=args.once, day=args.day))
+        params = DEFAULT
+        if args.swap_from:
+            if args.network == "finney":
+                print("--swap-from is for test networks: on mainnet the swap track starts with a release")
+                return 2
+            params = replace(DEFAULT, swap_from=args.swap_from)
+        asyncio.run(run(cfg, params, once=args.once, day=args.day))
         return 0
     if args.validator_command == "skip-day":
         from kokoah_subnet.mechanism import DEFAULT

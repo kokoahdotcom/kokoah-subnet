@@ -80,6 +80,8 @@ from .hyperliquid import (
 from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
+from .swap import MinerSeat
+from .swap_day import fetch_swap_inputs, score_swap_day
 
 log = logging.getLogger("kokoah_subnet.validator")
 BLOCK_SECONDS = 12
@@ -111,6 +113,7 @@ class ValidatorConfig:
     # attempt at the day, so a validator that comes back after an outage still retries before it scores without them
     retry_grace_hours: float = 3.0
     agent_service: str = ""  # the owner's agent service (its released list); empty: no account counts as an agent
+    swap_deployment: str = ""  # a Kokoah Swap deployment file to use instead of the repo's (testnets; section 17)
     watch: bool = False  # score and record every day, never submit weights
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -327,6 +330,8 @@ async def collect_and_score(
     agent_status: dict[str, bool] | None = None,
     agent_keys: Any = None,
     agent_http: Any = None,
+    swap_http: Any = None,
+    swap_reader: Any = None,
 ) -> DayResult:
     """Fetch everything for `day` (a completed UTC day), store it, score it, store the result."""
     start_ms, end_ms = day_bounds_ms(day)
@@ -336,6 +341,14 @@ async def collect_and_score(
     clock = now_ts if now_ts is not None else datetime.now(tz=UTC).timestamp()
     if proof_day and clock * 1000 < end_ms + params.score_after_hours * 3_600_000:
         raise NotPublished(f"{day} is scored {params.score_after_hours:g} h after it ends")
+    # the swap track (section 17): its list is waited for first, so a day it is not ready for reads nothing else
+    swap_in = None
+    if params.swap_on(day):
+        if swap_http is not None:
+            swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_http)
+        else:
+            async with httpx.AsyncClient(timeout=30) as swap_client:
+                swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_client)
     away_s = 2 * max(cfg.retry_missing_s, cfg.poll_s)
     past_deadline = clock >= retry_deadline(store, day, clock, end_ms, params, cfg.retry_grace_hours, away_s)
     lookups = Lookups()
@@ -527,6 +540,15 @@ async def collect_and_score(
     tao_usd, mark_source = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
     store.put_tao_mark(day, mark_source, tao_usd)
     price_usd = price_tao * tao_usd
+    # the swap pool's earnings are converted at the day's highest sampled price: a price that moved during the day
+    # never makes a trade earn more than its cap (section 17)
+    swap_price_usd = max(p for _, p in samples) * tao_usd if samples else price_usd
+    swap_result = None
+    if swap_in is not None:
+        seats = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in snap.neurons]
+        swap_result = await score_swap_day(swap_in, day, seats, params, swap_reader, swap_http)
+        for message in swap_result.errors:
+            store.put_error(day, None, None, "swap", message[:500])
 
     fills_by_address = by_user(fills)
     address_of_hotkey = {hk: a.address for hk, a in resolution.accepted.items() if hk in uid_of}
@@ -1214,6 +1236,8 @@ async def collect_and_score(
         positions=store.position_series(addresses, day_strings(day, params.quality_days)),
         owner_group_of=owner_group_of,
         penalized_until=store.penalties(day_index(cfg, day, params), before_day=day),
+        swap_scores=swap_result.scores if swap_result is not None else {},
+        swap_price_usd=swap_price_usd,
     )
     result = score_day(inputs, params)
     reports: list[tuple[str, int, str, str]] = []
@@ -1360,6 +1384,14 @@ async def collect_and_score(
     store.upsert_miners(miner_rows)
 
     published_json = json.loads(result_json(result, fallback_hotkey))
+    if swap_result is not None:  # only on a day the swap track is on: other days' artifacts are unchanged
+        published_json["swap"] = {
+            **swap_result.record,
+            "price_usd": swap_price_usd,
+            "earned_alpha": result.allocation.swap_earned,
+            "pool_alpha": result.allocation.swap_pool,
+            "pays_alpha": result.allocation.swap_pays,
+        }
     published_json.update(
         {
             "day": day,

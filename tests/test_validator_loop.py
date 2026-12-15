@@ -2663,3 +2663,44 @@ async def test_a_validator_that_reads_later_never_counts_a_profit_it_could_not_c
             await hl.close()
         (_, v0, _), (_, v1, moved) = store.equity_series(addr_a, 5)[-2:]
         assert v1 - v0 - moved == pytest.approx(expected, abs=1e-6), read_at
+
+
+async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Section 17: while the track is off the day is scored exactly as before and its record has no swap part; on, the
+    swap scores are paid first, up to what they earned, the rest is split as before, and the record shows the swap
+    side. One UID earns both kinds of pay."""
+    from kokoah_subnet.validator import collect as C
+    from kokoah_subnet.validator.swap_day import SwapInputs, SwapResult
+
+    calls: list[str] = []
+
+    async def fetch(network: str, path: str, day: str, params: Any, clock: float, http: Any) -> SwapInputs:
+        calls.append(day)
+        return SwapInputs(dep=None, past_deadline=False)
+
+    async def score(inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None) -> SwapResult:
+        assert HK_A in {s.hotkey for s in seats}
+        return SwapResult({HK_A: 30.0}, {"deployed": True, "trades": []}, [])
+
+    monkeypatch.setattr(C, "fetch_swap_inputs", fetch)
+    monkeypatch.setattr(C, "score_swap_day", score)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    off = await collect_and_score(cfg, DAY, store, hl, chain, DEFAULT)
+    off_json = json.loads(store.day(DAY) or "{}")
+    await hl.close()
+    assert not calls and "swap" not in off_json and off.allocation.swap_pays == {}
+    (tmp_path / "on").mkdir()
+    cfg, store, hl, chain, _, _ = _setup(tmp_path / "on")
+    on = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=DAY))
+    on_json = json.loads(store.day(DAY) or "{}")
+    await hl.close()
+    assert calls == [DAY]
+    price = on_json["swap"]["price_usd"]
+    assert price >= on_json["price_usd"] > 0  # the safe side: the day's highest sampled price
+    a = on.allocation
+    assert a.swap_pays == {HK_A: pytest.approx(30.0 * 2 / price)} and on_json["swap"]["earned_alpha"] == a.swap_earned
+    assert sum(a.volume_pays.values()) + sum(a.skill_pays.values()) == pytest.approx(a.pool_alpha - a.swap_pool)
+    assert on.weights(BURN)[HK_A] == pytest.approx(a.pays[HK_A] / a.pool_alpha) and BURN not in on.weights(BURN)
+    # the trading side is the same day, scaled to the smaller trading pool
+    scale = (a.pool_alpha - a.swap_pool) / a.pool_alpha
+    assert a.volume_pays[HK_B] == pytest.approx(off.allocation.volume_pays[HK_B] * scale)
