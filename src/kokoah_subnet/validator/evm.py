@@ -94,6 +94,7 @@ class Rpc:
 
     async def _raw(self, url: str, method: str, params: list[Any]) -> Any:
         last: Exception | None = None
+        silent = True  # every attempt failed without any answer from the endpoint (no connection, a timeout)
         for attempt in range(self.attempts):
             if attempt:
                 await asyncio.sleep(self.backoff_s * 2 ** (attempt - 1))
@@ -107,6 +108,7 @@ class Rpc:
             except httpx.HTTPError as exc:
                 last = exc
                 continue
+            silent = False
             if r.status_code == 429 or r.status_code >= 500:
                 last = ReadError(f"HTTP {r.status_code}")
                 continue
@@ -126,6 +128,8 @@ class Rpc:
                 last = ReadError(message[:200])
                 continue
             return body.get("result")
+        if silent:
+            raise NoResponse(f"{self.name} {url}: {method}: no answer: {last}")
         raise ReadError(f"{self.name} {url}: {method} failed: {last}")
 
     async def call(
@@ -146,7 +150,7 @@ class Rpc:
                 continue
             except ReadError as exc:
                 errors.append(str(exc))
-                failed += 1
+                failed += isinstance(exc, NoResponse)
                 continue
             if result is None and confirm_null:
                 nulls += 1
@@ -158,13 +162,17 @@ class Rpc:
         if nulls and not errors:
             return None
         message = "; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint"
-        if failed == len(self.urls) - len(skipped):  # not one endpoint of the chain answered
+        if failed and failed == len(self.urls) - len(skipped):  # not one endpoint of the chain answered at all
             raise Unreachable(message)
         raise ReadError(message)
 
 
+class NoResponse(ReadError):
+    """The endpoint gave no answer at all (no connection, timeouts), after every retry."""
+
+
 class Unreachable(ReadError):
-    """No endpoint of the chain answered at all, after every retry."""
+    """No endpoint of the chain answered at all, after every retry: a limit or an error answer is an answer."""
 
 
 class WrongChain(ReadError):

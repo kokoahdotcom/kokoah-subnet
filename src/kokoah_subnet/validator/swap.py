@@ -279,11 +279,13 @@ def parse_additions(
     registered: Mapping[str, str],
     cutoff_ms: int,
     verify: Any = default_verifier,
+    same_seat: Mapping[str, str] | None = None,
 ) -> tuple[list[Entry], list[str]]:
     """The miners' additions to `day` the subnet's service published, keeping only those the hotkey itself signed,
     while registered (`registered`: hotkey -> its coldkey at the day's end), by the cutoff; the earliest
     `MAX_ADDITIONS` per hotkey, and of each only the signer's own fills (the filler's mapped account is the hotkey's
-    coldkey). The service cannot make one up."""
+    coldkey). The service cannot make one up. `same_seat`: a hotkey a seat moved to since -> the day's hotkey, which
+    share one cap."""
     if not isinstance(doc, dict) or not isinstance(doc.get("additions"), list):
         raise ValueError("not a list of additions")
     known = dict(registered)
@@ -307,8 +309,9 @@ def parse_additions(
     entries: list[Entry] = []
     count: dict[str, int] = {}
     for _, hotkey, trades in sorted(signed, key=lambda s: (s[0], s[1])):
-        count[hotkey] = count.get(hotkey, 0) + 1
-        if count[hotkey] > MAX_ADDITIONS:
+        seat = (same_seat or {}).get(hotkey, hotkey)
+        count[seat] = count.get(seat, 0) + 1
+        if count[seat] > MAX_ADDITIONS:
             dropped.append(f"addition by {hotkey}: more than {MAX_ADDITIONS} in a day")
             continue
         for j, raw in enumerate(trades):
@@ -334,6 +337,9 @@ class Reader(Protocol):
     async def tao_usd(self, block: int) -> tuple[int, int] | None: ...
 
 
+DOWN_AFTER = 3  # reads in a row without any answer from a chain before it is not asked again in the run
+
+
 class ChainReader:
     """Reads over each chain's endpoints (`evm.Rpc`), each answer kept for the run."""
 
@@ -343,7 +349,8 @@ class ChainReader:
         }
         self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s, chain_id=dep.bittensor_chain_id)
         self._cache: dict[tuple[Any, ...], Any] = {}
-        self.down: dict[str, str] = {}  # a chain none of whose endpoints answered: not asked again in this run
+        self.down: dict[str, str] = {}  # a chain whose endpoints stopped answering: not asked again in this run
+        self._silent: dict[str, int] = {}  # reads in a row that no endpoint of the chain answered
 
     async def aclose(self) -> None:
         for r in self.rpcs.values():
@@ -355,16 +362,24 @@ class ChainReader:
         return self.rpcs[chain]
 
     async def _call(self, chain: str, method: str, params: list[Any], **kw: Any) -> Any:
-        """One read of `chain`, or ReadError at once when the chain was found unreachable earlier in this run (so an
-        outage costs one read's retries, not every entry's)."""
+        """One read of `chain`, or ReadError at once when the chain stopped answering earlier in this run: after
+        `DOWN_AFTER` reads in a row that no endpoint answered at all (a limit or an error answer never counts), so an
+        outage costs a few reads' retries, not every entry's."""
         rpc = self._rpc(chain)
         if chain in self.down:
             raise ReadError(f"{chain} unreachable in this run: {self.down[chain][:200]}")
         try:
-            return await rpc.call(method, params, **kw)
+            out = await rpc.call(method, params, **kw)
         except Unreachable as exc:
-            self.down[chain] = str(exc)
+            self._silent[chain] = self._silent.get(chain, 0) + 1
+            if self._silent[chain] >= DOWN_AFTER:
+                self.down[chain] = str(exc)
             raise
+        except ReadError:
+            self._silent[chain] = 0
+            raise
+        self._silent[chain] = 0
+        return out
 
     async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
         key = ("receipt", chain, tx)
@@ -864,6 +879,7 @@ async def check_day(
     details: list[dict[str, Any]] = []
     errors: list[str] = []
     seen: set[str] = set()
+    failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
     outcome: dict[tuple[tuple[str, str], ...], str | None] = {}  # an entry's fields -> its first copy's reason
     for e in entries:
         key = tuple(sorted(e.as_dict().items()))
@@ -875,7 +891,9 @@ async def check_day(
         try:
             c = await checker.check(e, seats)
         except ReadError as exc:
-            errors.append(f"{e.trade_id}: unreadable: {exc}")
+            if str(exc) not in failures:
+                failures.add(str(exc))
+                errors.append(f"{e.trade_id}: unreadable: {exc}")
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason
         if c.trade.reason is None and any(i in seen for i in c.ids):

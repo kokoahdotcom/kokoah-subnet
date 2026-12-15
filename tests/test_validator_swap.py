@@ -435,6 +435,21 @@ async def test_a_miner_whose_hotkey_was_swapped_since_the_swap_day_can_still_add
     assert dropped.scores == {}
 
 
+def test_a_seat_whose_hotkey_moved_shares_one_additions_cap() -> None:
+    rows = [trade(Fake()).as_dict()]  # never checked here: only the cap is counted
+    signed = lambda message, signature, hotkey: True  # noqa: E731
+    adds = [
+        {"hotkey": hk, "day": DAY, "trades": rows, "time_ms": T0 * 1000 + 87_000_000 + i, "signature": "0x"}
+        for i, hk in enumerate(["hk-old"] * S.MAX_ADDITIONS + ["hk-new"] * S.MAX_ADDITIONS)
+    ]
+    mine = {"hk-old": h160_to_ss58(FILLER), "hk-new": h160_to_ss58(FILLER)}
+    cutoff = int((T0 + 86_400 + ON.swap_scored_after_hours * 3600) * 1000)
+    apart, _ = S.parse_additions({"additions": adds}, DAY, mine, cutoff, signed)
+    shared, dropped = S.parse_additions({"additions": adds}, DAY, mine, cutoff, signed, {"hk-new": "hk-old"})
+    assert len(apart) == 2 * S.MAX_ADDITIONS * len(rows)
+    assert len(shared) == S.MAX_ADDITIONS * len(rows) and len(dropped) == S.MAX_ADDITIONS
+
+
 async def test_wash_trades_score_but_always_lose_money() -> None:
     fake = Fake()
     c = await check(fake, trade(fake, customer=FILLER, delay=0))
@@ -554,6 +569,47 @@ async def test_one_outside_lock_with_bittensor_locks_on_two_days_counts_once() -
     assert alone.trade.reason is None  # the second pairing is a complete trade on its own
     assert len(paid) == 1 and day_trades[0].reason is None and day_trades[1].reason == "already counted"
     assert {t.reason for t in next_trades} == {"the outside lock is not in this day"}
+
+
+async def test_one_bittensor_lock_with_outside_locks_on_two_days_counts_on_each_with_its_own_fee() -> None:
+    """A cash-out's Bittensor lock paired with two outside locks under its hash, one before midnight and one after:
+    each outside lock paid its own fee, so each pairing counts once, on its own outside lock's day."""
+    fake = Fake()
+    e = trade(fake, kind="cash_out", out=3, at=86_400 - 60, delay=30)  # the outside lock 30 s before midnight
+    late = trade(fake, kind="cash_out", out=3, at=86_400 - 60, delay=90)  # another, 30 s after midnight
+    late_lock = fake.receipts[("base", late.lock_tx)]["logs"][0]
+    data = bytes.fromhex(late_lock["data"][2:])
+    late_lock["data"] = "0x" + (data[:96] + bytes.fromhex(e.trade_id[2:])).hex()  # under the first trade's hash
+    reused = replace(
+        late, trade_id=e.trade_id, bittensor_lock_tx=e.bittensor_lock_tx, bittensor_deliver_tx=e.bittensor_deliver_tx
+    )
+    day_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e, reused], SEATS)
+    next_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, NEXT_DAY), [e, reused], SEATS)
+    assert [t.reason for t in day_trades] == [None, "the outside lock is not in this day"]
+    assert [t.reason for t in next_trades] == ["the outside lock is not in this day", None]
+
+
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_across_midnight_a_seat_counts_from_the_bittensor_lock_and_only_as_it_stood_at_the_days_end(
+    kind: str,
+) -> None:
+    """A cash-out's seat must be registered by the customer's Bittensor lock, which may fall on the day before; a
+    pay-in's seat is read at the swap day's last block, so a UID taken after midnight is not paid even when it was
+    registered before the filler's Bittensor lock."""
+    fake = Fake()
+    if kind == "cash_out":  # the customer's Bittensor lock 30 s before the day, the filler's outside lock in it
+        e = trade(fake, kind="cash_out", out=3, at=-30, delay=60)
+        bt_block = BT0 - 3
+        on_time = [replace(SEATS[0], registered_block=bt_block)]
+        late = [replace(SEATS[0], registered_block=bt_block + 1)]
+    else:  # the customer's outside lock 10 s before midnight, the filler's Bittensor lock after it
+        e = trade(fake, out=3, at=86_400 - 10, delay=20)
+        on_time = SEATS
+        late = [replace(SEATS[0], coldkey=h160_to_ss58(CUSTOMER))]  # the day's end: the UID was another coldkey's
+    paid = await S.Checker(DEP, fake, ON, DAY).check(e, on_time)
+    refused = await S.Checker(DEP, fake, ON, DAY).check(e, late)
+    assert paid.trade.reason is None and paid.trade.hotkey == "hk-filler"
+    assert refused.trade.hotkey is None and refused.detail["reason"] == "the filler is not a miner"
 
 
 async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_never_holds_the_day() -> None:
@@ -691,23 +747,32 @@ async def test_an_evm_failure_is_an_answer_and_a_wrong_chain_is_not_used() -> No
     assert await rpc.call("eth_getBlockByNumber", ["0x1", False], valid=lambda r: "ok" in r) == {"ok": 1}
 
 
-async def test_a_chain_none_of_whose_endpoints_answers_is_not_asked_again_in_the_run() -> None:
+@pytest.mark.parametrize("failure", ["silent", "limited"])
+async def test_a_chain_that_stops_answering_is_not_asked_again_in_the_run(failure: str) -> None:
+    """Reads that no endpoint answers at all (no connection, timeouts), a few in a row: the chain is not asked again in
+    the run. A limit or an error answer is an answer: it never stops the chain's other reads."""
     asked: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         asked.append(str(request.url))
-        return httpx.Response(503)
+        if failure == "silent":
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(429)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         reader = S.ChainReader(DEP, http, min_interval_s=0)
         for r in reader.rpcs.values():
             r.attempts, r.backoff_s = 1, 0
-        with pytest.raises(Unreachable):
-            await reader.receipt("base", h(1))
-        first = len(asked)
-        with pytest.raises(ReadError, match="unreachable in this run"):
-            await reader.receipt("base", h(2))
-        assert len(asked) == first  # no new reads of that chain
+        for i in range(S.DOWN_AFTER):
+            with pytest.raises(Unreachable if failure == "silent" else ReadError):
+                await reader.receipt("base", h(i + 1))
+        before = len(asked)
+        with pytest.raises(ReadError):
+            await reader.receipt("base", h(99))
+        if failure == "silent":
+            assert "base" in reader.down and len(asked) == before  # not asked again
+        else:
+            assert "base" not in reader.down and len(asked) > before
 
 
 async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:

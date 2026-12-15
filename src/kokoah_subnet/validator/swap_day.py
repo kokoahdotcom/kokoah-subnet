@@ -116,7 +116,8 @@ async def score_swap_day(
                 registered = {s.hotkey: s.coldkey for s in seats}
                 moved = hotkey_moves(seats, current)
                 registered.update({new: registered[old] for old, new in moved.items()})
-                added, dropped = parse_additions(inputs.additions_doc, day, registered, cutoff_ms)
+                same_seat = {new: old for old, new in moved.items()}
+                added, dropped = parse_additions(inputs.additions_doc, day, registered, cutoff_ms, same_seat=same_seat)
                 entries.extend(added)
                 notes.extend(dropped)
             except ValueError as exc:

@@ -404,10 +404,10 @@ async def swap_day_price(
         return 0.0, blocks, f"no price samples of {swap_day}"
     try:
         candles = await hl.candles(cfg.tao_coin, "1h", start_ms, end_ms)
+        closes = [float(c["c"]) for c in candles if "c" in c and start_ms <= int(c.get("t", start_ms)) < end_ms]
+        high = max(closes, default=0.0)
     except Exception as exc:  # noqa: BLE001 - recorded: the swap pool then pays nothing
         return 0.0, blocks, f"no TAO candles of {swap_day} ({exc})"
-    closes = [float(c["c"]) for c in candles if "c" in c and start_ms <= int(c.get("t", start_ms)) < end_ms]
-    high = max(closes, default=0.0)
     if high <= 0:
         return 0.0, blocks, f"no TAO candles of {swap_day}"
     return max(p for _, p in samples) * high, blocks, ""
