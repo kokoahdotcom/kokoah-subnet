@@ -238,7 +238,9 @@ def build_parser() -> argparse.ArgumentParser:
     swsub = swap.add_subparsers(dest="swap_command", required=True)
     sadd = swsub.add_parser("add", help="send trades the day's list missed, signed by the hotkey (section 17)")
     sadd.add_argument("--service", required=True, help="the subnet's service, e.g. https://api.kokoah.com/miners")
-    sadd.add_argument("--day", required=True, help="the UTC day of the trades' Bittensor locks (YYYY-MM-DD)")
+    sadd.add_argument(
+        "--day", required=True, help="the UTC day of the trades' outside locks, the ones that paid the fee (YYYY-MM-DD)"
+    )
     sadd.add_argument("--trades", type=Path, required=True, help="a JSON list of trades in the daily list's format")
     sadd.add_argument("--wallet", required=True)
     sadd.add_argument("--wallet-hotkey", default="default")

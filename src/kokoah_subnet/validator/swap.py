@@ -44,7 +44,7 @@ from kokoah_subnet.mechanism.params import Params
 from kokoah_subnet.mechanism.swap import SwapTrade
 
 from .builder_feed import NotPublished
-from .evm import ReadError, Reverted, Rpc
+from .evm import ReadError, Reverted, Rpc, Unreachable
 
 log = logging.getLogger("kokoah_subnet.validator")
 
@@ -279,11 +279,13 @@ def parse_additions(
     registered: Mapping[str, str],
     cutoff_ms: int,
     verify: Any = default_verifier,
+    same_seat: Mapping[str, str] | None = None,
 ) -> tuple[list[Entry], list[str]]:
     """The miners' additions to `day` the subnet's service published, keeping only those the hotkey itself signed,
     while registered (`registered`: hotkey -> its coldkey at the day's end), by the cutoff; the earliest
     `MAX_ADDITIONS` per hotkey, and of each only the signer's own fills (the filler's mapped account is the hotkey's
-    coldkey). The service cannot make one up."""
+    coldkey). The service cannot make one up. `same_seat`: a hotkey a seat moved to since -> the day's hotkey, which
+    share one cap."""
     if not isinstance(doc, dict) or not isinstance(doc.get("additions"), list):
         raise ValueError("not a list of additions")
     known = dict(registered)
@@ -307,8 +309,9 @@ def parse_additions(
     entries: list[Entry] = []
     count: dict[str, int] = {}
     for _, hotkey, trades in sorted(signed, key=lambda s: (s[0], s[1])):
-        count[hotkey] = count.get(hotkey, 0) + 1
-        if count[hotkey] > MAX_ADDITIONS:
+        seat = (same_seat or {}).get(hotkey, hotkey)
+        count[seat] = count.get(seat, 0) + 1
+        if count[seat] > MAX_ADDITIONS:
             dropped.append(f"addition by {hotkey}: more than {MAX_ADDITIONS} in a day")
             continue
         for j, raw in enumerate(trades):
@@ -334,6 +337,9 @@ class Reader(Protocol):
     async def tao_usd(self, block: int) -> tuple[int, int] | None: ...
 
 
+DOWN_AFTER = 3  # reads in a row without any answer from a chain before it is not asked again in the run
+
+
 class ChainReader:
     """Reads over each chain's endpoints (`evm.Rpc`), each answer kept for the run."""
 
@@ -343,6 +349,8 @@ class ChainReader:
         }
         self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s, chain_id=dep.bittensor_chain_id)
         self._cache: dict[tuple[Any, ...], Any] = {}
+        self.down: dict[str, str] = {}  # a chain whose endpoints stopped answering: not asked again in this run
+        self._silent: dict[str, int] = {}  # reads in a row that no endpoint of the chain answered
 
     async def aclose(self) -> None:
         for r in self.rpcs.values():
@@ -353,10 +361,30 @@ class ChainReader:
             raise ValueError(f"unknown chain {chain}")
         return self.rpcs[chain]
 
+    async def _call(self, chain: str, method: str, params: list[Any], **kw: Any) -> Any:
+        """One read of `chain`, or ReadError at once when the chain stopped answering earlier in this run: after
+        `DOWN_AFTER` reads in a row that no endpoint answered at all (a limit or an error answer never counts), so an
+        outage costs a few reads' retries, not every entry's."""
+        rpc = self._rpc(chain)
+        if chain in self.down:
+            raise ReadError(f"{chain} unreachable in this run: {self.down[chain][:200]}")
+        try:
+            out = await rpc.call(method, params, **kw)
+        except Unreachable as exc:
+            self._silent[chain] = self._silent.get(chain, 0) + 1
+            if self._silent[chain] >= DOWN_AFTER:
+                self.down[chain] = str(exc)
+            raise
+        except Exception:  # an answer, even a refusal (Reverted) or a limit: the chain is there
+            self._silent[chain] = 0
+            raise
+        self._silent[chain] = 0
+        return out
+
     async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
         key = ("receipt", chain, tx)
         if key not in self._cache:
-            r = await self._rpc(chain).call("eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
+            r = await self._call(chain, "eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
             if r is None:
                 return None  # not kept: it may still come
             self._cache[key] = r
@@ -367,7 +395,7 @@ class ChainReader:
         key = ("block", chain, tag)
         if isinstance(number, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
-        b = await self._rpc(chain).call("eth_getBlockByNumber", [tag, False], valid=_block_ok)
+        b = await self._call(chain, "eth_getBlockByNumber", [tag, False], valid=_block_ok)
         if not isinstance(b, dict):
             raise ReadError(f"{chain}: no block {number}")
         if isinstance(number, int):
@@ -379,7 +407,7 @@ class ChainReader:
         key = ("call", chain, to, data, tag)
         if isinstance(block, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
-        out = await self._rpc(chain).call("eth_call", [{"to": to, "data": data}, tag])
+        out = await self._call(chain, "eth_call", [{"to": to, "data": data}, tag])
         if not isinstance(out, str):
             raise ReadError(f"{chain}: eth_call to {to} gave no data")
         if isinstance(block, int):
@@ -390,11 +418,10 @@ class ChainReader:
         """The chain's accepted TAO/USD at `block` (USD x 1e9 per TAO) and the block it was fed at; None: never."""
         key = ("tao_usd", block)
         if key not in self._cache:
-            rpc = self._rpc(BITTENSOR)
-            block_hash = await rpc.call("chain_getBlockHash", [block])
+            block_hash = await self._call(BITTENSOR, "chain_getBlockHash", [block])
             if not block_hash:
                 raise ReadError(f"bittensor: no hash for block {block}")
-            raw = await rpc.call("state_getStorage", [TAO_USD_KEY, block_hash])
+            raw = await self._call(BITTENSOR, "state_getStorage", [TAO_USD_KEY, block_hash])
             try:
                 value = bytes.fromhex(str(raw)[2:]) if raw else b""
             except ValueError as exc:
@@ -603,6 +630,23 @@ class MinerSeat:
     registered_block: int
 
 
+def hotkey_moves(day_end: Sequence[MinerSeat], current: Sequence[MinerSeat]) -> dict[str, str]:
+    """Hotkeys swapped since a day ended: the same UID, coldkey and registration under a new hotkey (old -> new)."""
+    now_at = {x.uid: x for x in current}
+    out: dict[str, str] = {}
+    for seat in day_end:
+        cur = now_at.get(seat.uid)
+        if (
+            cur is not None
+            and cur.hotkey != seat.hotkey
+            and cur.coldkey == seat.coldkey
+            and seat.registered_block
+            and cur.registered_block == seat.registered_block
+        ):
+            out[seat.hotkey] = cur.hotkey
+    return out
+
+
 def seat_for(filler: str, at_block: int, seats: Iterable[MinerSeat]) -> MinerSeat | None:
     """The UID a fill pays: the filler's coldkey's, registered at or before the fill (the earliest such, then the
     lowest UID). A seat registered after the fill, or owned by another coldkey, is never paid for it."""
@@ -700,11 +744,9 @@ class Checker:
             outside_lock_id=out_id, bittensor_lock_id=bt_id, kind_on_bittensor=kind, netuid=int(netuid),
             outside_block=lock.block, bittensor_block=bt.block, amount=str(amount), delivered=str(got_amount),
         )  # fmt: skip
-        # the day and the settlement window
-        if not self.start_s <= bt.ts < self.end_s:
-            raise Unscored("the Bittensor lock is not in this day")
-        # the outside lock too: a lock, and the one fee it paid, then count on one day only (a trade whose locks are
-        # on both sides of midnight does not score)
+        # the day and the settlement window: a trade belongs to the UTC day of its outside lock, the lock that pays the
+        # fee, so one fee counts on one day only (each lock counts once in a day); its Bittensor lock may fall on
+        # either side of midnight
         if not self.start_s <= lock.ts < self.end_s:
             raise Unscored("the outside lock is not in this day")
         if max(claim.ts, dl.ts) > self.settle_s:
@@ -828,17 +870,16 @@ async def check_day(
     checker: Checker,
     entries: Sequence[Entry],
     seats: Sequence[MinerSeat],
-    past_deadline: bool,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
     """Every entry checked, in order (the list's first, then the miners' additions): the first entry of a trade that
     passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as already
-    counted, and an exact repeat of an entry is not read again. A list entry whose read fails waits for a retry until
-    the deadline, after it the entry scores nothing; a miner's addition that cannot be read scores nothing at once
-    (its reads never hold the day)."""
+    counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the endpoints'
+    retries) scores nothing and is recorded: the swap side never holds the day."""
     trades: list[SwapTrade] = []
     details: list[dict[str, Any]] = []
     errors: list[str] = []
     seen: set[str] = set()
+    failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
     outcome: dict[tuple[tuple[str, str], ...], str | None] = {}  # an entry's fields -> its first copy's reason
     for e in entries:
         key = tuple(sorted(e.as_dict().items()))
@@ -850,9 +891,9 @@ async def check_day(
         try:
             c = await checker.check(e, seats)
         except ReadError as exc:
-            if not past_deadline and e.source == "list":
-                raise
-            errors.append(f"{e.trade_id}: unreadable: {exc}")
+            if str(exc) not in failures:
+                failures.add(str(exc))
+                errors.append(f"{e.trade_id}: unreadable: {exc}")
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason
         if c.trade.reason is None and any(i in seen for i in c.ids):

@@ -109,12 +109,10 @@ class Params:
     swap_score_cash_outs: bool = True  # sales of TAO or alpha score like purchases
     swap_emission_per_scored_usd: float = 2.0  # the emission, in USD, a scored USD earns
     swap_fee_bps: int = 75  # Kokoah Swap's fee: a trade that paid less scores nothing
-    # a trade counts on the UTC day of its Bittensor lock, only when every leg completed within this many hours after
-    # that day ends; the day is scored `swap_score_after_hours` after it ends, and waits for Kokoah Swap's list of the
-    # day's trades until `swap_list_deadline_hours`
+    # a trade counts on the UTC day of its outside lock, only when every leg completed within this many hours after
+    # that day ends. A swap day is paid with the next day: its list, additions and checks are read when that day is
+    # scored, so the traders' day keeps its hour and never waits for the swap side
     swap_settle_hours: float = 2.0
-    swap_score_after_hours: float = 3.0
-    swap_list_deadline_hours: float = 9.0
     # exclusions (section 3)
     mark_clip: float = 0.005
     mirror_window_s: float = 60.0
@@ -172,8 +170,8 @@ class Params:
         if self.swap_most_per_usd >= self.swap_fee_bps / 1e4:
             # a trade could earn as much emission as the fee it pays: a filler trading with itself would profit
             raise ValueError("a swap's most emission must stay below its fee")
-        if not 0 <= self.swap_settle_hours < self.swap_score_after_hours <= self.swap_list_deadline_hours:
-            raise ValueError("need 0 <= swap_settle_hours < swap_score_after_hours <= swap_list_deadline_hours")
+        if not 0 <= self.swap_settle_hours <= self.swap_scored_after_hours - 2:
+            raise ValueError("swap_settle_hours must leave 2 h for the legs to be final before the swap day is scored")
 
     @property
     def builder_fee_bps(self) -> float:
@@ -211,8 +209,20 @@ class Params:
         """The most emission, in USD, one USD of a swap's size can earn (at the fastest fill)."""
         return self.swap_emission_per_scored_usd * (1 + self.swap_speed_bonus) * self.swap_reward_rate
 
+    def swap_day(self, day: str) -> str | None:
+        """The swap day paid with scoring day `day` (section 17): the day before, when the swap track counts it."""
+        before = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+        return before if self.swap_on(before) else None
+
+    @property
+    def swap_scored_after_hours(self) -> float:
+        """How long after a swap day ends it is scored: with the next day, `score_after_hours` after that day ends.
+        Miners' additions for it close then."""
+        return 24 + self.score_after_hours
+
     def swap_on(self, day: str) -> bool:
-        """Whether `day` has a swap pool (section 17): never while `swap_from` is empty."""
+        """Whether the swap track counts `day`'s trades (section 17): never while `swap_from` is empty. They are paid
+        with the next day (`swap_day`)."""
         return bool(self.swap_from) and day >= self.swap_from
 
     def spot_counts(self, day: str) -> bool:

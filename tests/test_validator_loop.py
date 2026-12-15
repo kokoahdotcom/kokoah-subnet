@@ -52,6 +52,7 @@ PERPS_JUST_FUNDED: set[str] = set()  # ... until just now: only the live point s
 PERPS_FUNDED_AT: dict[str, int] = {}  # address -> when its perps account was funded after an empty week
 PNL_SHIFT: dict[str, float] = {}  # address -> another request's profit baseline (its window's first point moved)
 DAY = "2026-10-21"
+PREV = "2026-10-20"  # the swap day paid with DAY
 DAY_MS = 1792540800000
 H = 3_600_000
 EARLY = DAY_MS / 1000 + 86_400 + 3600  # an hour after the day ended: before the deadline
@@ -1835,9 +1836,9 @@ async def test_a_spec_7_2_day_waits_until_an_hour_after_it_ends(tmp_path: Path) 
     assert not scoring_due(cfg, store, end + 3599, DAY, params)
     assert scoring_due(cfg, store, end + 3600, DAY, params)
     assert scoring_due(cfg, store, end + 60, DAY)  # before spec 7.2 a day is tried as soon as it ends
-    swap_on = replace(params, swap_from=DAY)  # the swap track: three hours, when its list and additions close
-    assert not scoring_due(cfg, store, end + 3 * 3600 - 1, DAY, swap_on)
-    assert scoring_due(cfg, store, end + 3 * 3600, DAY, swap_on)
+    swap_on = replace(params, swap_from=PREV)  # paying the day before's swaps changes nothing in the hour
+    assert not scoring_due(cfg, store, end + 3599, DAY, swap_on)
+    assert scoring_due(cfg, store, end + 3600, DAY, swap_on)
     await hl.close()
 
 
@@ -2679,11 +2680,13 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
 
     calls: list[str] = []
 
-    async def fetch(network: str, path: str, day: str, params: Any, clock: float, http: Any) -> SwapInputs:
+    async def fetch(network: str, path: str, day: str, http: Any) -> SwapInputs:
         calls.append(day)
-        return SwapInputs(dep=None, past_deadline=False)
+        return SwapInputs(dep=None)
 
-    async def score(inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None) -> SwapResult:
+    async def score(
+        inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None, current: Any = ()
+    ) -> SwapResult:
         assert HK_A in {s.hotkey for s in await seats()}  # the subnet at the day's last block
         return SwapResult({HK_A: 30.0}, {"deployed": True, "trades": []}, [])
 
@@ -2700,10 +2703,10 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
     assert not calls and "swap" not in off_json and off.allocation.swap_pays == {}
     (tmp_path / "on").mkdir()
     cfg, store, hl, chain, _, _ = _setup(tmp_path / "on")
-    on = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=DAY))
+    on = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
     on_json = json.loads(store.day(DAY) or "{}")
     await hl.close()
-    assert calls == [DAY]
+    assert calls == [PREV]  # the day before's swaps, paid with this day
     price = on_json["swap"]["price_usd"]
     assert price >= on_json["price_usd"] > 0  # the safe side: the day's highest sampled price
     a = on.allocation
@@ -2715,14 +2718,16 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
     assert a.volume_pays[HK_B] == pytest.approx(off.allocation.volume_pays[HK_B] * scale)
 
 
-def _swap_stand_ins(monkeypatch: pytest.MonkeyPatch, past_deadline: bool, scores: dict[str, float]) -> None:
+def _swap_stand_ins(monkeypatch: pytest.MonkeyPatch, scores: dict[str, float]) -> None:
     from kokoah_subnet.validator import collect as C
     from kokoah_subnet.validator.swap_day import SwapInputs, SwapResult
 
-    async def fetch(network: str, path: str, day: str, params: Any, clock: float, http: Any) -> SwapInputs:
-        return SwapInputs(dep=None, past_deadline=past_deadline)
+    async def fetch(network: str, path: str, day: str, http: Any) -> SwapInputs:
+        return SwapInputs(dep=None)
 
-    async def score(inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None) -> SwapResult:
+    async def score(
+        inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None, current: Any = ()
+    ) -> SwapResult:
         await seats()
         return SwapResult(dict(scores), {"deployed": True, "trades": [], "scores": scores}, [])
 
@@ -2734,38 +2739,96 @@ def _swap_stand_ins(monkeypatch: pytest.MonkeyPatch, past_deadline: bool, scores
     monkeypatch.setattr(C, "day_end_block", day_end_block)
 
 
-async def test_the_swap_pool_waits_for_the_days_tao_candles_then_pays_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("candles", ["none", "down"])
+async def test_without_the_swap_days_own_tao_candles_the_swap_pool_pays_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candles: str
 ) -> None:
-    """Section 17: without the day's own TAO candles the day waits until the swap deadline; after it, the swap pool
-    pays nothing that day and the rest of the day is scored as usual."""
-    from kokoah_subnet.validator.builder_feed import NotPublished
+    """Section 17: the swap pool converts at the swap day's own prices, from blocks spread over that day; without its
+    TAO candles (none, or the exchange failing) the swap pool pays nothing, and the traders' day is scored at its hour
+    as usual (never waited for, never failed)."""
+    asked: list[int] = []
+    swap_start = DAY_MS - 86_400_000
 
-    def no_tao_candles(request: httpx.Request) -> httpx.Response:
+    def no_swap_day_candles(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if body["type"] == "candleSnapshot" and body["req"]["interval"] == "1h" and body["req"]["coin"] == "TAO":
-            return httpx.Response(200, json=[])
+            asked.append(body["req"]["startTime"])
+            if body["req"]["startTime"] == swap_start:
+                return httpx.Response(200, json=[]) if candles == "none" else httpx.Response(500)
         return _info_handler(request)
 
-    on = replace(DEFAULT, swap_from=DAY)
-    for past in (False, True):
-        sub = tmp_path / str(past)
-        sub.mkdir()
-        _swap_stand_ins(monkeypatch, past, {HK_A: 30.0})
-        cfg, store, hl, chain, _, _ = _setup(sub)
-        hl._client = httpx.AsyncClient(transport=httpx.MockTransport(no_tao_candles))
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    now = datetime.now(tz=UTC).timestamp()
+    chain._block = 20_000 + int((now - DAY_MS / 1000) / 12)  # a chain that reaches back past both days
+    hl._client = httpx.AsyncClient(transport=httpx.MockTransport(no_swap_day_candles))
+    try:
+        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
+    finally:
+        await hl.close()
+    assert swap_start in asked and DAY_MS in asked  # the swap day's candles for the swap pool, the day's for its own
+    assert sum(result.allocation.swap_pays.values()) == 0.0 and result.allocation.swap_pool == 0.0
+    assert sum(result.allocation.volume_pays.values()) > 0
+    rows = store.execute_sql("select message from errors where stage = 'swap'")
+    assert any(f"no TAO candles of {PREV}" in r["message"] and "pays nothing" in r["message"] for r in rows)
+    blocks = json.loads(store.day(DAY) or "{}")["swap"]["price_blocks"]
+    swap_start_block = chain._block - (now - swap_start / 1000) / 12
+    assert len(blocks) == DEFAULT.price_samples
+    assert all(swap_start_block - 400 <= b <= swap_start_block + 7_200 + 400 for b in blocks)  # the swap day's own
+
+
+async def test_the_start_day_itself_pays_no_swaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the swap track's start day nothing of it is read and the day is exactly the track-off day."""
+    calls: list[str] = []
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    from kokoah_subnet.validator import collect as C
+
+    async def fetch(network: str, path: str, day: str, http: Any) -> Any:
+        calls.append(day)
+        raise AssertionError("not read on the start day")
+
+    monkeypatch.setattr(C, "fetch_swap_inputs", fetch)
+    results = []
+    for name, params in (("off", DEFAULT), ("start", replace(DEFAULT, swap_from=DAY))):
+        (tmp_path / name).mkdir()
+        cfg, store, hl, chain, _, _ = _setup(tmp_path / name)
         try:
-            if not past:
-                with pytest.raises(NotPublished):
-                    await collect_and_score(cfg, DAY, store, hl, chain, on)
-                continue
-            result = await collect_and_score(cfg, DAY, store, hl, chain, on)
+            results.append((await collect_and_score(cfg, DAY, store, hl, chain, params), store.day(DAY)))
         finally:
             await hl.close()
-        assert sum(result.allocation.swap_pays.values()) == 0.0 and result.allocation.swap_pool == 0.0
-        assert sum(result.allocation.volume_pays.values()) > 0
-        rows = store.execute_sql("select message from errors where stage = 'swap'")
-        assert any("the swap pool pays nothing" in r["message"] for r in rows)
+    (off, off_json), (start, start_json) = results
+    assert not calls and start.weights(BURN) == off.weights(BURN) and start.allocation == off.allocation
+    assert "swap" not in json.loads(start_json or "{}")
+
+
+async def test_a_missing_swap_list_is_recorded_and_the_day_scored(tmp_path: Path) -> None:
+    """The real fetch with Kokoah Swap's list and the additions both missing: the day is scored at its hour, the swap
+    pool pays nothing and both gaps are recorded."""
+    dep = tmp_path / "dep.json"
+    dep.write_text(
+        json.dumps(
+            {
+                "list_url": "https://swap.example/{day}.json",
+                "additions_url": "https://service.example/swap/additions/{day}",
+                "bittensor": {"rpc": ["https://bt.example"], "pay_in": "0x" + "a1" * 20},
+                "chains": {},
+            }
+        )
+    )
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    cfg = replace(cfg, swap_deployment=str(dep))
+    swap_http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+    try:
+        result = await collect_and_score(
+            cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV), swap_http=swap_http
+        )
+    finally:
+        await hl.close()
+        await swap_http.aclose()
+    assert result.allocation.swap_pool == 0.0 and sum(result.allocation.volume_pays.values()) > 0
+    rows = [r["message"] for r in store.execute_sql("select message from errors where stage = 'swap'")]
+    assert any(m.startswith("swap list:") for m in rows) and any(m.startswith("swap additions:") for m in rows)
+    assert json.loads(store.day(DAY) or "{}")["swap"]["day"] == PREV
 
 
 async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
@@ -2776,13 +2839,13 @@ async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
     for new_registration in (False, True):
         sub = tmp_path / str(new_registration)
         sub.mkdir()
-        _swap_stand_ins(monkeypatch, False, {"hkOld": 30.0})
+        _swap_stand_ins(monkeypatch, {"hkOld": 30.0})
         cfg, store, hl, chain, _, _ = _setup(sub)
         chain.neurons[1] = replace(chain.neurons[1], block_at_registration=500)
         old = replace(chain.neurons[1], hotkey="hkOld", block_at_registration=500 if not new_registration else 400)
         chain.neurons_at[9_000] = [old if n.uid == 1 else n for n in chain.neurons]
         try:
-            result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=DAY))
+            result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
         finally:
             await hl.close()
         pays = result.allocation.swap_pays
@@ -2794,7 +2857,7 @@ async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
     # keeps its own day's pay
     sub = tmp_path / "chained"
     sub.mkdir()
-    _swap_stand_ins(monkeypatch, False, {"hkOld": 30.0, HK_A: 10.0})
+    _swap_stand_ins(monkeypatch, {"hkOld": 30.0, HK_A: 10.0})
     cfg, store, hl, chain, _, _ = _setup(sub)
     chain.neurons[1] = replace(chain.neurons[1], block_at_registration=500)
     chain.neurons[2] = replace(chain.neurons[2], block_at_registration=600, hotkey="hkNew")
@@ -2802,7 +2865,7 @@ async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
         replace(n, hotkey={1: "hkOld", 2: HK_A}[n.uid]) if n.uid in (1, 2) else n for n in chain.neurons
     ]
     try:
-        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=DAY))
+        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
     finally:
         await hl.close()
     pays = result.allocation.swap_pays

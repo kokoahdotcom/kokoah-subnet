@@ -863,7 +863,7 @@ def create_app(
             start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
         except ValueError:
             raise HTTPException(status_code=400, detail="day is YYYY-MM-DD") from None
-        return start, start + 86_400 + DEFAULT.swap_score_after_hours * 3600
+        return start, start + 86_400 + DEFAULT.swap_scored_after_hours * 3600
 
     @app.post("/swap/additions")
     async def swap_add(request: Request) -> dict[str, Any]:

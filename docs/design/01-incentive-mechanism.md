@@ -51,11 +51,11 @@ hotkey).
 
 ## Swap miners
 
-Kokoah Swap settles every trade with two locks, one on each chain, so no one can take a customer's coins. A swap
-miner wins an order in a sealed auction and fills it with its own funds. Its reward follows the size of the trades it
-fills, with up to 50% more for filling fast; a fill much worse than the market price (more than 2%) earns nothing.
-Each day, swap miners together receive what their swaps earned, and never more than 20% of the day's miner
-emission; the rest stays with the traders. A swap's reward is worth less than the fee the trade pays, at the day's
+Kokoah Swap settles every trade with two locks, one on each chain, so no one can take a customer's coins. A swap miner
+wins an order in a sealed auction and fills it with its own funds. Its reward follows the size of the trades it fills,
+with up to 50% more for filling fast; a fill much worse than the market price (more than 2%) earns nothing. Each day's
+swaps are paid with the next day: swap miners together receive what they earned, and never more than 20% of that day's
+miner emission; the rest stays with the traders. A swap's reward is worth less than the fee the trade pays, at the day's
 price, so swapping with yourself loses money.
 
 Validators check every swap on the chains themselves: both locks, the payment to the miner and the fee. A trade

@@ -17,8 +17,7 @@ from eth_abi.abi import encode
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
 from kokoah_subnet.validator import swap as S
-from kokoah_subnet.validator.builder_feed import NotPublished
-from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc
+from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc, Unreachable
 from kokoah_subnet.validator.swap_day import SwapInputs, fetch_swap_inputs, score_swap_day
 
 ON = replace(DEFAULT, swap_from="2026-12-01")
@@ -326,7 +325,7 @@ async def test_a_coin_that_is_not_scored_and_a_fee_not_paid() -> None:
 async def test_the_day_and_the_settlement_window() -> None:
     fake = Fake()
     other_day = await check(fake, trade(fake, at=86_400 + 60))
-    assert other_day.trade.reason == "the Bittensor lock is not in this day"
+    assert other_day.trade.reason == "the outside lock is not in this day"
     late = await check(fake, trade(fake, at=86_000, settle=3 * 3600))
     assert late.trade.reason is not None and "after the day" in late.trade.reason
     just = await check(fake, trade(fake, at=86_000, settle=3600))
@@ -375,7 +374,7 @@ async def test_a_trade_listed_twice_or_added_by_two_miners_counts_once() -> None
     e = trade(fake)
     by_miner = replace(e, source="miner hk-filler")
     checker = S.Checker(DEP, fake, ON, DAY)
-    trades, details, errors = await S.check_day(checker, [e, e, by_miner], SEATS, past_deadline=False)
+    trades, details, errors = await S.check_day(checker, [e, e, by_miner], SEATS)
     assert [t.reason for t in trades] == [None, "already counted", "already counted"] and not errors
     assert swap_scores(trades, ON) == {"hk-filler": pytest.approx(trade_score(trades[0], ON))}
 
@@ -384,9 +383,7 @@ async def test_an_invalid_list_entry_does_not_hide_a_valid_addition() -> None:
     fake = Fake()
     e = trade(fake)
     wrong = replace(e, filler=CUSTOMER)  # the list names the wrong filler
-    trades, _, _ = await S.check_day(
-        S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS, False
-    )
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS)
     assert trades[0].reason is not None and trades[1].reason is None
 
 
@@ -399,17 +396,58 @@ async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
             {"hotkey": "hk-filler", "day": DAY, "trades": rows, "time_ms": T0 * 1000 + 87_000_000, "signature": "0xok"}
         ]
     }
-    cutoff = (T0 + 86_400 + 3 * 3600) * 1000
+    cutoff = int((T0 + 86_400 + ON.swap_scored_after_hours * 3600) * 1000)  # with the next day, 25 h after
     signed = lambda message, signature, hotkey: signature == "0xok" and "kokoah-swap-add-1 day=2026-12-20" in message  # noqa: E731
     mine = {"hk-filler": h160_to_ss58(FILLER)}
     entries, dropped = S.parse_additions(doc, DAY, mine, cutoff, signed)
     assert len(entries) == 1 and not dropped and entries[0].source == "miner hk-filler"
-    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, False)
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS)
     assert trades[0].reason is None and trades[0].hotkey == "hk-filler"
     # unsigned, unregistered or late additions are dropped
     for bad in ({"signature": "0xno"}, {"hotkey": "hk-stranger"}, {"time_ms": cutoff + 1}, {"day": "2026-12-19"}):
         doc_bad = {"additions": [{**doc["additions"][0], **bad}]}
         assert S.parse_additions(doc_bad, DAY, mine, cutoff, signed)[0] == []
+    a_day_later = {"additions": [{**doc["additions"][0], "time_ms": (T0 + 2 * 86_400) * 1000}]}
+    assert len(S.parse_additions(a_day_later, DAY, mine, cutoff, signed)[0]) == 1  # still open the next day
+
+
+async def test_a_miner_whose_hotkey_was_swapped_since_the_swap_day_can_still_add() -> None:
+    from bittensor.keyfiles import Keypair
+
+    fake = Fake()
+    missed = trade(fake)
+    new = Keypair.create_from_uri("//Alice")  # the public dev key: the hotkey the UID moved to
+    rows = [missed.as_dict()]
+    time_ms = (T0 + 86_400 + 3600) * 1000
+    signature = "0x" + bytes(new.sign(S.addition_message(DAY, new.ss58_address, rows, time_ms).encode())).hex()
+    doc = {
+        "additions": [
+            {"hotkey": new.ss58_address, "day": DAY, "trades": rows, "time_ms": time_ms, "signature": signature}
+        ]
+    }
+    inputs = SwapInputs(dep=DEP, additions_doc=doc)
+    seat = SEATS[0]
+    now = [S.MinerSeat(seat.uid, new.ss58_address, seat.coldkey, seat.registered_block)]
+    kept = await score_swap_day(inputs, DAY, SEATS, ON, reader=fake, current=now)
+    assert kept.scores.get(seat.hotkey, 0) > 0  # paid to the day's seat, which the validator then moves to `new`
+    reused = [S.MinerSeat(seat.uid, new.ss58_address, seat.coldkey, seat.registered_block + 1)]  # a new registration
+    dropped = await score_swap_day(SwapInputs(dep=DEP, additions_doc=doc), DAY, SEATS, ON, reader=fake, current=reused)
+    assert dropped.scores == {}
+
+
+def test_a_seat_whose_hotkey_moved_shares_one_additions_cap() -> None:
+    rows = [trade(Fake()).as_dict()]  # never checked here: only the cap is counted
+    signed = lambda message, signature, hotkey: True  # noqa: E731
+    adds = [
+        {"hotkey": hk, "day": DAY, "trades": rows, "time_ms": T0 * 1000 + 87_000_000 + i, "signature": "0x"}
+        for i, hk in enumerate(["hk-old"] * S.MAX_ADDITIONS + ["hk-new"] * S.MAX_ADDITIONS)
+    ]
+    mine = {"hk-old": h160_to_ss58(FILLER), "hk-new": h160_to_ss58(FILLER)}
+    cutoff = int((T0 + 86_400 + ON.swap_scored_after_hours * 3600) * 1000)
+    apart, _ = S.parse_additions({"additions": adds}, DAY, mine, cutoff, signed)
+    shared, dropped = S.parse_additions({"additions": adds}, DAY, mine, cutoff, signed, {"hk-new": "hk-old"})
+    assert len(apart) == 2 * S.MAX_ADDITIONS * len(rows)
+    assert len(shared) == S.MAX_ADDITIONS * len(rows) and len(dropped) == S.MAX_ADDITIONS
 
 
 async def test_wash_trades_score_but_always_lose_money() -> None:
@@ -444,12 +482,10 @@ async def test_a_day_that_crosses_an_rpc_failure() -> None:
     e = trade(fake)
     fake.down.add("base")
     checker = S.Checker(DEP, fake, ON, DAY)
-    with pytest.raises(ReadError):  # before the deadline: the day waits and is tried again
-        await S.check_day(checker, [e], SEATS, past_deadline=False)
-    trades, _, errors = await S.check_day(checker, [e], SEATS, past_deadline=True)
+    trades, _, errors = await S.check_day(checker, [e], SEATS)  # never waited for: recorded, and scores nothing
     assert trades[0].reason is not None and trades[0].reason.startswith("unreadable") and errors
     fake.down.clear()
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, past_deadline=False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS)
     assert trades[0].reason is None and not errors
 
 
@@ -500,15 +536,80 @@ NEXT_DAY = "2026-12-21"
 
 
 @pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
-async def test_a_trade_across_midnight_scores_on_neither_day(kind: str) -> None:
-    # one outside lock and its one fee: paired with a Bittensor lock on another day it could otherwise count on both
-    # days (two Bittensor locks under one hash, or one lock in two roles); both locks must be in the scored day
+async def test_a_trade_across_midnight_counts_once_on_its_outside_locks_day(kind: str) -> None:
+    """A trade belongs to the day of its outside lock (the lock that pays the fee), wherever its Bittensor lock is."""
     fake = Fake()
-    e = trade(fake, kind=kind, at=86_400 - 6, delay=30)
+    # the customer's lock 6 s before midnight, the filler's after it
+    e = trade(fake, kind=kind, out=3, at=86_400 - 6, delay=30)
     first = await check(fake, e)
     second = await S.Checker(DEP, fake, ON, NEXT_DAY).check(e, SEATS)
-    reasons = {first.trade.reason, second.trade.reason}
-    assert reasons == {"the outside lock is not in this day", "the Bittensor lock is not in this day"}
+    outside_day_is_first = kind == "pay_in"  # the customer's lock is the outside one in a pay-in
+    scored, other = (first, second) if outside_day_is_first else (second, first)
+    assert scored.trade.reason is None and trade_score(scored.trade, ON) > 0
+    assert other.trade.reason == "the outside lock is not in this day"
+
+
+async def test_one_outside_lock_with_bittensor_locks_on_two_days_counts_once() -> None:
+    """One outside lock and its one fee, paired with a second Bittensor lock under the same hash after midnight: both
+    pairings belong to the outside lock's day, where the lock counts once, and to no other day."""
+    fake = Fake()
+    e = trade(fake, out=3, at=86_400 - 30, delay=12)  # a pay-in: the customer's outside lock 30 s before midnight
+    late = trade(fake, out=3, at=86_400, delay=5)  # another Bittensor lock, 5 s after midnight
+    lock_r = fake.receipts[("base", e.lock_tx)]
+    late_lock = fake.receipts[(S.BITTENSOR, late.bittensor_lock_tx)]
+    # the second Bittensor lock under the first trade's hash
+    data = bytes.fromhex(late_lock["logs"][0]["data"][2:])
+    late_lock["logs"][0]["data"] = "0x" + (data[:64] + bytes.fromhex(e.trade_id[2:]) + data[96:]).hex()
+    reused = replace(e, bittensor_lock_tx=late.bittensor_lock_tx, bittensor_deliver_tx=late.bittensor_deliver_tx)
+    assert lock_r is fake.receipts[("base", reused.lock_tx)]
+    day_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e, reused], SEATS)
+    next_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, NEXT_DAY), [e, reused], SEATS)
+    paid = [t for t in day_trades + next_trades if t.reason is None]
+    alone = await S.Checker(DEP, fake, ON, DAY).check(reused, SEATS)
+    assert alone.trade.reason is None  # the second pairing is a complete trade on its own
+    assert len(paid) == 1 and day_trades[0].reason is None and day_trades[1].reason == "already counted"
+    assert {t.reason for t in next_trades} == {"the outside lock is not in this day"}
+
+
+async def test_one_bittensor_lock_with_outside_locks_on_two_days_counts_on_each_with_its_own_fee() -> None:
+    """A cash-out's Bittensor lock paired with two outside locks under its hash, one before midnight and one after:
+    each outside lock paid its own fee, so each pairing counts once, on its own outside lock's day."""
+    fake = Fake()
+    e = trade(fake, kind="cash_out", out=3, at=86_400 - 60, delay=30)  # the outside lock 30 s before midnight
+    late = trade(fake, kind="cash_out", out=3, at=86_400 - 60, delay=90)  # another, 30 s after midnight
+    late_lock = fake.receipts[("base", late.lock_tx)]["logs"][0]
+    data = bytes.fromhex(late_lock["data"][2:])
+    late_lock["data"] = "0x" + (data[:96] + bytes.fromhex(e.trade_id[2:])).hex()  # under the first trade's hash
+    reused = replace(
+        late, trade_id=e.trade_id, bittensor_lock_tx=e.bittensor_lock_tx, bittensor_deliver_tx=e.bittensor_deliver_tx
+    )
+    day_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e, reused], SEATS)
+    next_trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, NEXT_DAY), [e, reused], SEATS)
+    assert [t.reason for t in day_trades] == [None, "the outside lock is not in this day"]
+    assert [t.reason for t in next_trades] == ["the outside lock is not in this day", None]
+
+
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_across_midnight_a_seat_counts_from_the_bittensor_lock_and_only_as_it_stood_at_the_days_end(
+    kind: str,
+) -> None:
+    """A cash-out's seat must be registered by the customer's Bittensor lock, which may fall on the day before; a
+    pay-in's seat is read at the swap day's last block, so a UID taken after midnight is not paid even when it was
+    registered before the filler's Bittensor lock."""
+    fake = Fake()
+    if kind == "cash_out":  # the customer's Bittensor lock 30 s before the day, the filler's outside lock in it
+        e = trade(fake, kind="cash_out", out=3, at=-30, delay=60)
+        bt_block = BT0 - 3
+        on_time = [replace(SEATS[0], registered_block=bt_block)]
+        late = [replace(SEATS[0], registered_block=bt_block + 1)]
+    else:  # the customer's outside lock 10 s before midnight, the filler's Bittensor lock after it
+        e = trade(fake, out=3, at=86_400 - 10, delay=20)
+        on_time = SEATS
+        late = [replace(SEATS[0], coldkey=h160_to_ss58(CUSTOMER))]  # the day's end: the UID was another coldkey's
+    paid = await S.Checker(DEP, fake, ON, DAY).check(e, on_time)
+    refused = await S.Checker(DEP, fake, ON, DAY).check(e, late)
+    assert paid.trade.reason is None and paid.trade.hotkey == "hk-filler"
+    assert refused.trade.hotkey is None and refused.detail["reason"] == "the filler is not a miner"
 
 
 async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_never_holds_the_day() -> None:
@@ -519,7 +620,7 @@ async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_neve
         ref_block = BT0 + (fake.blocks["base"][lock_block] - T0) // 12
         key = next(k for k in fake.calls if k[1] == S.ALPHA_PRECOMPILE and k[3] == ref_block)
         fake.calls[key] = answer
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [refused, empty], SEATS, False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [refused, empty], SEATS)
     assert trades[0].reason is not None and trades[0].reason.startswith("Reverted")
     assert trades[1].reason is not None and not errors and all(trade_score(t, ON) == 0 for t in trades)
 
@@ -564,7 +665,7 @@ async def test_an_unreadable_addition_scores_nothing_at_once() -> None:
         return await Fake.receipt(fake, chain, tx)
 
     fake.receipt = receipt  # type: ignore[method-assign]
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [listed, added], SEATS, past_deadline=False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [listed, added], SEATS)
     assert trades[0].reason is None and trades[1].reason is not None and trades[1].reason.startswith("unreadable")
     assert len(errors) == 1
 
@@ -577,22 +678,20 @@ async def test_the_seats_are_read_once_and_only_for_a_day_with_entries() -> None
         asked.append(1)
         return SEATS
 
-    empty = await score_swap_day(SwapInputs(dep=DEP, past_deadline=False), DAY, seats_at_day_end, ON, reader=fake)
+    empty = await score_swap_day(SwapInputs(dep=DEP), DAY, seats_at_day_end, ON, reader=fake)
     assert empty.scores == {} and not asked
-    inputs = SwapInputs(dep=DEP, past_deadline=False, entries=[trade(fake)])
+    inputs = SwapInputs(dep=DEP, entries=[trade(fake)])
     result = await score_swap_day(inputs, DAY, seats_at_day_end, ON, reader=fake)
     assert asked == [1] and set(result.scores) == {"hk-filler"} and result.scores["hk-filler"] > 0
 
 
-async def test_an_unreachable_bittensor_endpoint_never_holds_the_day_past_the_deadline() -> None:
+async def test_an_unreachable_bittensor_endpoint_never_holds_the_day() -> None:
     fake = Fake()
     entries = [trade(fake)]
     fake.down.add(S.BITTENSOR)
-    with pytest.raises(ReadError):  # before the deadline the day waits
-        await score_swap_day(SwapInputs(dep=DEP, past_deadline=False, entries=entries), DAY, SEATS, ON, reader=fake)
-    late = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True, entries=entries), DAY, SEATS, ON, reader=fake)
-    assert late.scores == {} and len(late.errors) == 1
-    nothing = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True), DAY, SEATS, ON, reader=fake)
+    down = await score_swap_day(SwapInputs(dep=DEP, entries=entries), DAY, SEATS, ON, reader=fake)
+    assert down.scores == {} and len(down.errors) == 1
+    nothing = await score_swap_day(SwapInputs(dep=DEP), DAY, SEATS, ON, reader=fake)
     assert nothing.scores == {} and not nothing.errors
 
 
@@ -648,6 +747,93 @@ async def test_an_evm_failure_is_an_answer_and_a_wrong_chain_is_not_used() -> No
     assert await rpc.call("eth_getBlockByNumber", ["0x1", False], valid=lambda r: "ok" in r) == {"ok": 1}
 
 
+@pytest.mark.parametrize("failure", ["silent", "limited"])
+async def test_a_chain_that_stops_answering_is_not_asked_again_in_the_run(failure: str) -> None:
+    """Reads that no endpoint answers at all (no connection, timeouts), a few in a row: the chain is not asked again in
+    the run. A limit or an error answer is an answer: it never stops the chain's other reads."""
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        if failure == "silent":
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(429)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        for r in reader.rpcs.values():
+            r.attempts, r.backoff_s = 1, 0
+        for i in range(S.DOWN_AFTER):
+            with pytest.raises(Unreachable if failure == "silent" else ReadError):
+                await reader.receipt("base", h(i + 1))
+        before = len(asked)
+        with pytest.raises(ReadError):
+            await reader.receipt("base", h(99))
+        if failure == "silent":
+            assert "base" in reader.down and len(asked) == before  # not asked again
+        else:
+            assert "base" not in reader.down and len(asked) > before
+
+
+async def test_a_dead_endpoint_is_asked_after_the_others_and_never_holds_every_read() -> None:
+    """An endpoint that gave no answer at all is asked last from then on (still asked when the others fail), so its
+    retries are spent once, not on every read; it moves back to its place once it answers."""
+    a, b = "https://a.example/", "https://b.example/"
+    asked: list[str] = []
+    b_up = [True]
+    a_up = [False]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        url, body = str(request.url), json.loads(request.content)
+        asked.append(url)
+        if (url == a and not a_up[0]) or (url == b and not b_up[0]):
+            raise httpx.ConnectError("no route", request=request)
+        result = None if body["method"] == "eth_getTransactionReceipt" else "0x01"  # an unknown transaction
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        rpc = Rpc("base", [a, b], http, min_interval_s=0, attempts=3, backoff_s=0)
+        for _ in range(10):
+            assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
+        assert asked.count(a) == 3 and asked.count(b) == 10  # a's three tries, once
+        asked.clear()
+        for i in range(10):  # unknown transactions (as made-up entries name): b's null is not confirmed by asking a
+            with pytest.raises(ReadError):
+                await rpc.call("eth_getTransactionReceipt", [h(i)], confirm_null=True)
+        assert asked == [b] * 10
+        asked.clear()
+        b_up[0], a_up[0] = False, True  # b dies, a comes back: a is still asked when b fails
+        assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
+        assert asked == [b] * 3 + [a]
+        asked.clear()
+        assert await rpc.call("eth_call", [{}, "latest"]) == "0x01" and asked == [a]
+
+
+async def test_a_refused_call_is_an_answer_and_resets_the_silent_count() -> None:
+    """Silent, silent, refused, silent: the chain answered in between, so it is not marked down."""
+    script = ["silent", "silent", "refused", "silent"]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if script[0] == "silent":
+            raise httpx.ConnectError("no route", request=request)
+        if body["method"] == "eth_chainId":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": hex(8453)})
+        error = {"code": -32603, "message": 'evm error: Other("SubnetNotExists")'}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": error})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        for r in reader.rpcs.values():
+            r.attempts, r.backoff_s = 1, 0
+        while script:
+            expected = Unreachable if script[0] == "silent" else Reverted  # the call itself refused
+            with pytest.raises(expected):
+                await reader._call("base", "eth_call", [{}, "latest"])
+            script.pop(0)
+        assert "base" not in reader.down
+
+
 async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:
     import struct
 
@@ -667,7 +853,7 @@ async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:
         assert await reader.tao_usd(7_000_001) is None  # not three numbers: no price
 
 
-async def test_the_days_list_and_additions_are_waited_for_until_the_deadline(tmp_path: Any) -> None:
+async def test_the_days_list_and_additions_are_read_once_and_never_waited_for(tmp_path: Any) -> None:
     dep_file = tmp_path / "dep.json"
     raw = json.loads(json.dumps({**{"list_url": DEP.list_url, "additions_url": DEP.additions_url}}))
     raw["bittensor"] = {"rpc": ["https://bt.example"], "pay_in": PAY_IN}
@@ -683,19 +869,9 @@ async def test_the_days_list_and_additions_are_waited_for_until_the_deadline(tmp
             return httpx.Response(200, json={"version": 1, "day": DAY, "trades": []})
         return httpx.Response(200, json={"day": DAY, "additions": []})
 
-    end = T0 + 86_400
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        with pytest.raises(NotPublished):  # not before 3 h after the day
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 3600, http)
-        with pytest.raises(NotPublished):  # no list yet, before the deadline
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        served["swap.example"] = 200
-        with pytest.raises(NotPublished):  # the additions answer 404: waited for too
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        served["service.example"] = 200
-        got = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        assert got is not None and not got.errors and got.additions_doc == {"day": DAY, "additions": []}
-        served.clear()
-        late = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 10 * 3600, http)
-        assert late is not None and late.past_deadline and len(late.errors) == 2  # scored without either
-        assert await fetch_swap_inputs("test", str(dep_file), DAY, DEFAULT, end + 10 * 3600, http) is None
+        missing = await fetch_swap_inputs("test", str(dep_file), DAY, http)
+        assert len(missing.errors) == 2 and not missing.entries  # scored without either, recorded
+        served.update({"swap.example": 200, "service.example": 200})
+        got = await fetch_swap_inputs("test", str(dep_file), DAY, http)
+        assert not got.errors and got.additions_doc == {"day": DAY, "additions": []}

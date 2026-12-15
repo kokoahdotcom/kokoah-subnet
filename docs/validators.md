@@ -236,18 +236,18 @@ All times are UTC.
 4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, the swap pool and the two
    trading rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
 
-   **The swap track** (spec §17, from its start day). The day is scored no sooner than 03:00 UTC. The validator
-   fetches Kokoah Swap's list of the day's trades and the miners' signed additions from the subnet's service, and
+   **The swap track** (spec §17, from the day after its start day). Each day also pays the day before's swaps, at
+   the day's usual hour. The validator fetches Kokoah Swap's list of that swap day's trades and the miners' signed
+   additions from the subnet's service, and
    checks every entry on the chains: receipts and blocks from each chain's free public endpoints (Ethereum, Base,
    Arbitrum, BNB Chain and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for coin
    prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
    endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
-   the same for every validator. A missing list, an unreachable service, a list entry that cannot be read, or the
-   day's own alpha price samples and TAO candles still missing are waited for until 09:00 UTC; after that the day is
-   scored with what could be read (without the day's prices, the swap pool pays nothing), and each gap is recorded as
-   a `swap` error. A miner's addition that cannot be read scores nothing at once. The subnet's seats at the day's last
-   block are read from the validator's own node. The day's artifact has a `swap` section: every entry, its checks and
-   score, and the swap pool.
+   the same for every validator. Nothing of it is waited for: a missing list, an unreachable service, an entry that
+   cannot be read, or the swap day's own alpha price samples and TAO candles missing (then the swap pool pays
+   nothing) are recorded as `swap` errors, and the day is scored with what could be read. The subnet's seats at the
+   swap day's last block are read from the validator's own node. The day's artifact has a `swap` section: the swap
+   day, every entry, its checks and score, and the swap pool.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long
    scoring pass runs: scoring runs beside the loop, on a connection of its own. The SDK follows the subnet's
    settings, including commit-reveal.
@@ -426,4 +426,4 @@ one recorded unless given `--allow-older`, and never one whose code cannot work 
 | No verified agents | `--agent-service https://api.kokoah.com/miners` must be set and reachable. |
 | Different figures from another validator | Compare the `/days/<day>` artifacts, and check that both run the same release. |
 | The updater says `no signature of the release workflow` or `refused` | The published tag names an image the release workflow did not sign, or an older one; nothing was installed and the validator keeps running. Tell the subnet team. |
-| The exchange's history itself was unavailable for a whole day | The operator announces it; close the day with `uv run kokoah-subnet validator skip-day --day YYYY-MM-DD --burn-hotkey <ss58>`, passing the hotkey the announcement names (the owner hotkey when no burn hotkey is published). Days are scored and closed in order only: the day must be the one after the latest scored day. |
+| The exchange's history itself was unavailable for a whole day | The operator announces it; close the day with `uv run kokoah-subnet validator skip-day --day YYYY-MM-DD --burn-hotkey <ss58>`, passing the hotkey the announcement names (the owner hotkey when no burn hotkey is published). Days are scored and closed in order only: the day must be the one after the latest scored day. Skipping a day also drops the swap pay of the day before it, which that day would have paid (spec §17). |

@@ -53,6 +53,7 @@ class Rpc:
         self.chain_id = chain_id
         self._chain_ok: set[str] = set()
         self._chain_wrong: dict[str, str] = {}
+        self._quiet: set[str] = set()  # endpoints whose last read got no answer at all: asked last
         self._last: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
@@ -94,6 +95,7 @@ class Rpc:
 
     async def _raw(self, url: str, method: str, params: list[Any]) -> Any:
         last: Exception | None = None
+        silent = True  # every attempt failed without any answer from the endpoint (no connection, a timeout)
         for attempt in range(self.attempts):
             if attempt:
                 await asyncio.sleep(self.backoff_s * 2 ** (attempt - 1))
@@ -107,6 +109,7 @@ class Rpc:
             except httpx.HTTPError as exc:
                 last = exc
                 continue
+            silent = False
             if r.status_code == 429 or r.status_code >= 500:
                 last = ReadError(f"HTTP {r.status_code}")
                 continue
@@ -126,6 +129,8 @@ class Rpc:
                 last = ReadError(message[:200])
                 continue
             return body.get("result")
+        if silent:
+            raise NoResponse(f"{self.name} {url}: {method}: no answer: {last}")
         raise ReadError(f"{self.name} {url}: {method} failed: {last}")
 
     async def call(
@@ -134,19 +139,38 @@ class Rpc:
         """The first endpoint's answer, the next endpoint when one gives up or (with `valid`) gives a malformed
         answer. With `confirm_null`, a null answer is asked of every other endpoint too, and is returned only when
         every endpoint of the right chain answered null: a null beside an endpoint that failed is a ReadError (tried
-        again later). An endpoint of another chain is not one of the chain's endpoints."""
+        again later). An endpoint of another chain is not one of the chain's endpoints. An endpoint whose last read
+        got no answer at all is asked after the others (still asked when they fail), so a dead endpoint costs its
+        retries once, not on every read; the order never changes what is returned. Nor is it asked to confirm a null:
+        the null stays unconfirmed, as beside any endpoint that failed."""
         errors: list[str] = []
         skipped: list[str] = []
-        nulls = 0
-        for url in self.urls:
+        nulls = failed = 0
+        order = [u for u in self.urls if u not in self._quiet] + [u for u in self.urls if u in self._quiet]
+        for url in order:
+            if confirm_null and nulls and url in self._quiet:
+                # a null so far, and an endpoint that gave no answer earlier in the run: not asked again for it (its
+                # retries would be spent on every unknown transaction); the null stays unconfirmed (a ReadError)
+                errors.append(f"{self.name} {url}: no answer earlier in this run")
+                continue
             try:
                 result = await self._once(url, method, params)
             except WrongChain as exc:
                 skipped.append(str(exc))
                 continue
+            except NoResponse as exc:
+                errors.append(str(exc))
+                failed += 1
+                self._quiet.add(url)
+                continue
             except ReadError as exc:
                 errors.append(str(exc))
+                self._quiet.discard(url)
                 continue
+            except Reverted:
+                self._quiet.discard(url)
+                raise
+            self._quiet.discard(url)
             if result is None and confirm_null:
                 nulls += 1
                 continue
@@ -156,7 +180,18 @@ class Rpc:
             return result
         if nulls and not errors:
             return None
-        raise ReadError("; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint")
+        message = "; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint"
+        if failed and failed == len(self.urls) - len(skipped):  # not one endpoint of the chain answered at all
+            raise Unreachable(message)
+        raise ReadError(message)
+
+
+class NoResponse(ReadError):
+    """The endpoint gave no answer at all (no connection, timeouts), after every retry."""
+
+
+class Unreachable(ReadError):
+    """No endpoint of the chain answered at all, after every retry: a limit or an error answer is an answer."""
 
 
 class WrongChain(ReadError):

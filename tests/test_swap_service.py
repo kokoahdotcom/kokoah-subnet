@@ -17,7 +17,7 @@ from kokoah_subnet.validator.swap import MAX_ADDITIONS, addition_message, defaul
 
 DAY = "2026-12-20"
 START = datetime(2026, 12, 20, tzinfo=UTC).timestamp()
-CLOSE = START + 86_400 + 3 * 3600
+CLOSE = START + 86_400 + 25 * 3600  # scored with the next day, at 01:00 UTC
 ALICE, BOB = Keypair.create_from_uri("//Alice"), Keypair.create_from_uri("//Bob")
 TRADE = {
     "id": "0x" + "11" * 32,
