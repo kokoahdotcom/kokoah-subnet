@@ -589,6 +589,7 @@ async def collect_and_score(
         # a hotkey swapped since the day ended (the same UID, coldkey and registration under a new hotkey) keeps the
         # day's swap pay: it is paid to the hotkey the weights go to
         now_at = {x.uid: x for x in snap.neurons}
+        moves: dict[str, str] = {}
         for seat in day_end_seats:
             cur = now_at.get(seat.uid)
             if (
@@ -599,12 +600,13 @@ async def collect_and_score(
                 and seat.registered_block
                 and (cur.block_at_registration or 0) == seat.registered_block
             ):
-                swap_result.scores[cur.hotkey] = swap_result.scores.get(cur.hotkey, 0.0) + swap_result.scores.pop(
-                    seat.hotkey
-                )
-                swap_result.record.setdefault("notes", []).append(
-                    f"uid {seat.uid}: the day's swap pay goes to its new hotkey {cur.hotkey} (hotkey swap)"
-                )
+                moves[seat.hotkey] = cur.hotkey
+        earned = {old: swap_result.scores.pop(old) for old in moves}  # decided from the day's scores, never chained
+        for from_hk, to_hk in moves.items():
+            swap_result.scores[to_hk] = swap_result.scores.get(to_hk, 0.0) + earned[from_hk]
+            swap_result.record.setdefault("notes", []).append(
+                f"the day's swap pay of {from_hk} goes to its new hotkey {to_hk} (hotkey swap)"
+            )
         if swap_price_usd <= 0:
             swap_result.errors.append("no price samples or TAO candles of the day: the swap pool pays nothing")
         for message in swap_result.errors:

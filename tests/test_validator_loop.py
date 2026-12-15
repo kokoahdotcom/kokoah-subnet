@@ -2790,6 +2790,23 @@ async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
             assert pays.get(HK_A, 0.0) == 0.0
         else:
             assert pays[HK_A] > 0 and "hkOld" not in pays
+    # a freed hotkey taken by another UID: uid 2 moved from HK_A to hkNew, then uid 1 from hkOld to HK_A; each UID
+    # keeps its own day's pay
+    sub = tmp_path / "chained"
+    sub.mkdir()
+    _swap_stand_ins(monkeypatch, False, {"hkOld": 30.0, HK_A: 10.0})
+    cfg, store, hl, chain, _, _ = _setup(sub)
+    chain.neurons[1] = replace(chain.neurons[1], block_at_registration=500)
+    chain.neurons[2] = replace(chain.neurons[2], block_at_registration=600, hotkey="hkNew")
+    chain.neurons_at[9_000] = [
+        replace(n, hotkey={1: "hkOld", 2: HK_A}[n.uid]) if n.uid in (1, 2) else n for n in chain.neurons
+    ]
+    try:
+        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=DAY))
+    finally:
+        await hl.close()
+    pays = result.allocation.swap_pays
+    assert pays[HK_A] == pytest.approx(3 * pays["hkNew"]) and "hkOld" not in pays
 
 
 async def test_the_days_last_block_from_the_validators_own_node(tmp_path: Path) -> None:
