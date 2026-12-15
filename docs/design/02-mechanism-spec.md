@@ -454,8 +454,8 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 | agents | sealed machines on Google Cloud Confidential Space running an approved harness image; checked daily by each validator (§16) |
 | swap pool | first from the day's pool: `W_d = min(20% × A_d, E_{d−1})`, the day before's swaps, shared by swap score; nothing of it burned; the first swap pool is the day after the swap track's start day (§17) |
 | swap scores | size × 0.225% × speed (up to 1.5, falling to 1 over 120 s); 0 for a fill more than 2% worse than the pool after the fee, a fee under 0.75%, or a coin validators do not price; 2 USD of emission per scored USD, at the swap day's highest sampled alpha price (at most 0.675% of a trade's size, below its 0.75% fee) |
-| swap window | the UTC day of the trade's Bittensor lock; every leg completed within 2 h after the day; scored and paid with the next day, at its hour (25 h after the swap day); nothing waited for |
-| swap trades | Kokoah Swap's daily list plus miners' signed additions of their own fills (at most 5 a day per hotkey, 20 trades each), every entry checked on chain, both locks in the day; each trade and each of its two locks counted once |
+| swap window | the UTC day of the trade's outside lock (the one that pays the fee); every leg completed within 2 h after the day; scored and paid with the next day, at its hour (25 h after the swap day); nothing waited for |
+| swap trades | Kokoah Swap's daily list plus miners' signed additions of their own fills (at most 5 a day per hotkey, 20 trades each), every entry checked on chain; each trade and each of its two locks counted once |
 | buyback | the collected fees, on the owner's cadence, by `add_stake_burn` |
 | owner share | `owner_cut_auto_lock_enabled` on |
 | emission split | miner 41%, owner 18% (locked), validators 41% (the chain's default) |
@@ -702,10 +702,10 @@ cash-out  coin paid to the customer (USD)  vs  (simSwapAlphaForTao(alpha) or the
           at the customer's Bittensor lock
 ```
 
-**The day.** A trade belongs to the UTC day of its Bittensor lock's block, and counts only when its outside lock is
-stamped in that day too (a lock, and the one fee it paid, count on one day only: a trade whose two locks are on both
-sides of midnight does not score), and both legs completed (the outside lock claimed, the Bittensor lock delivered)
-in blocks stamped within 2 hours after that day ends. A swap day is scored and paid with the next day, when that
+**The day.** A trade belongs to the UTC day of its outside lock's block, the lock that pays the fee, wherever its
+Bittensor lock falls: a trade across midnight counts once, on that day, and one lock and the one fee it paid can
+never count on two days (in a day each lock counts once). It counts when both legs completed (the outside lock
+claimed, the Bittensor lock delivered) in blocks stamped within 2 hours after that day ends. A swap day is scored and paid with the next day, when that
 day is scored at its usual hour (one hour after it ends, §3): the traders' day keeps its hour and never waits for
 the swap side, and by then the list is long published and every leg final. Only final blocks are read. Every
 validator that can read every entry gets the same result whenever it runs; only reads that still fail after each
@@ -713,7 +713,8 @@ endpoint's retries can differ between validators, and each is recorded.
 
 **Finding the trades.** Validators do not scan whole chains.
 
-- **Kokoah Swap's list.** Each UTC day's settled trades, published at a fixed URL (in the release):
+- **Kokoah Swap's list.** Each UTC day's settled trades (by the outside lock's block), published at a fixed URL (in
+  the release):
   `{"version": 1, "day": "YYYY-MM-DD", "trades": [{"id", "filler", "chain", "lock_tx", "claim_tx",
   "bittensor_lock_tx", "bittensor_deliver_tx"}]}`: the trade's hash, the filler's address, the outside chain, and
   the transactions of the outside lock and its claim and of the Bittensor lock and its delivery, published once
