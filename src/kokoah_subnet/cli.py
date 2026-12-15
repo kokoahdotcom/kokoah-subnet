@@ -234,6 +234,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="test networks only: switch the swap track on from this day (YYYY-MM-DD); a release does it on mainnet",
     )
+    swap = sub.add_parser("swap", help="swap miners: add Kokoah Swap trades a day's list missed")
+    swsub = swap.add_subparsers(dest="swap_command", required=True)
+    sadd = swsub.add_parser("add", help="send trades the day's list missed, signed by the hotkey (section 17)")
+    sadd.add_argument("--service", required=True, help="the subnet's service, e.g. https://api.kokoah.com/miners")
+    sadd.add_argument("--day", required=True, help="the UTC day of the trades' Bittensor locks (YYYY-MM-DD)")
+    sadd.add_argument("--trades", type=Path, required=True, help="a JSON list of trades in the daily list's format")
+    sadd.add_argument("--wallet", required=True)
+    sadd.add_argument("--wallet-hotkey", default="default")
+    sadd.add_argument("--wallet-path", default=None)
     owner = sub.add_parser("owner", help="operator tools")
     osub = owner.add_subparsers(dest="owner_command", required=True)
     ocommit = osub.add_parser("commit-file", help="commit the day's builder file hash from the owner hotkey")
@@ -383,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
         return _validator(args)
     if args.command == "owner":
         return _owner(args)
+    if args.command == "swap":
+        return _swap(args)
     if args.command == "verify":
         from kokoah_subnet.mechanism import verify
 
@@ -675,6 +686,41 @@ def _detail(response: Any) -> str:
         return str(response.json()["detail"])
     except (ValueError, KeyError, TypeError):
         return str(response.text)[:300]
+
+
+def _swap(args: argparse.Namespace) -> int:
+    """`swap add`: the trades are checked for their format here, signed by the hotkey and sent; validators check each
+    one on chain."""
+    import time
+
+    import httpx
+
+    from kokoah_subnet.validator.swap import MAX_ADDITION_TRADES, addition_message, parse_entry
+
+    try:
+        trades = json.loads(args.trades.read_text())
+        if not isinstance(trades, list) or not 0 < len(trades) <= MAX_ADDITION_TRADES:
+            raise ValueError(f"give a JSON list of 1 to {MAX_ADDITION_TRADES} trades")
+        for i, t in enumerate(trades):
+            try:
+                parse_entry(t, "check")
+            except ValueError as exc:
+                raise ValueError(f"trade {i}: {exc}") from None
+    except (OSError, ValueError) as exc:
+        print(f"cannot use {args.trades}: {exc}")
+        return 1
+    wallet = _wallet(args)
+    hotkey = wallet.hotkey.ss58_address
+    time_ms = int(time.time() * 1000)
+    signature = "0x" + bytes(wallet.hotkey.sign(addition_message(args.day, hotkey, trades, time_ms).encode())).hex()
+    body = {"hotkey": hotkey, "day": args.day, "trades": trades, "time_ms": time_ms, "signature": signature}
+    try:
+        r = httpx.post(f"{args.service.rstrip('/')}/swap/additions", json=body, timeout=60)
+    except httpx.HTTPError as exc:
+        print(f"cannot reach the service at {args.service}: {exc!r}")
+        return 1
+    print(r.status_code, r.text)
+    return 0 if r.status_code == 200 else 1
 
 
 def _wallet(args: argparse.Namespace) -> Any:
