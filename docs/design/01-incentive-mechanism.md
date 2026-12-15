@@ -14,6 +14,9 @@ by hand or with an agent, so every scored trade carries Kokoah's builder code an
 the trade). Validators read the public Hyperliquid data of the linked addresses and share the day's miner emission
 among them. Kokoah uses the fees to buy back and burn the subnet's token.
 
+Miners can also be swap miners: they fill Kokoah Swap trades (coins on Ethereum, Base, Arbitrum or BNB Chain swapped
+for TAO, alpha or Gamma, and back) with their own funds, and are rewarded for the swaps they fill.
+
 ## Who can earn on a day
 
 Simple rules, checked every day:
@@ -27,7 +30,8 @@ Before a miner has qualified, everything is still recorded, but its trades earn 
 
 ## How the day's pay is shared
 
-The whole miner emission is paid out every day, in two parts:
+The whole miner emission is paid out every day. Swap miners are paid first, for the swaps they fill (see "Swap
+miners" below); what they do not earn, and the whole day when there are no swaps, is shared by traders in two parts:
 
 1. **80% for activity.** Shared by the Kokoah fees each miner paid on perpetuals and, from 27 November 2026, on spot
    sells, tokenized stocks among them. From 30 November 2026 a day's fees count in full on that day only; the
@@ -42,7 +46,22 @@ The whole miner emission is paid out every day, in two parts:
    weighed on its own record; copy trading is never punished. On a day nobody passes, this part joins the activity
    part.
 
-Nothing is capped and nothing is burned (only a day with nobody to pay would go to the burn hotkey).
+Nothing is capped and nothing is burned (only a day with no trader to pay sends the traders' part to the burn
+hotkey).
+
+## Swap miners
+
+Kokoah Swap settles every trade with two locks, one on each chain, so no one can take a customer's coins. A swap
+miner wins an order in a sealed auction and fills it with its own funds. Its reward follows the size of the trades it
+fills, with up to 50% more for filling fast; a fill much worse than the market price (more than 2%) earns nothing.
+Each day, swap miners together receive what their swaps earned, and never more than 20% of the day's miner
+emission; the rest stays with the traders. A swap's reward is worth less than the fee the trade pays, at the day's
+price, so swapping with yourself loses money.
+
+Validators check every swap on the chains themselves: both locks, the payment to the miner and the fee. A trade
+Kokoah Swap's daily list misses can be added by the miner, signed with its hotkey; it is checked the same way, and
+each trade counts once. A swap miner is a UID on the subnet whose coldkey is the mirror of the address it fills
+with; one UID can earn both as a trader and as a swap miner.
 
 ## Fair play
 

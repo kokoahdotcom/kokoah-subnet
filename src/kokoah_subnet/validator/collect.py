@@ -80,6 +80,8 @@ from .hyperliquid import (
 from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
+from .swap import MinerSeat, block_at
+from .swap_day import day_end_s, fetch_swap_inputs, score_swap_day
 
 log = logging.getLogger("kokoah_subnet.validator")
 BLOCK_SECONDS = 12
@@ -111,6 +113,7 @@ class ValidatorConfig:
     # attempt at the day, so a validator that comes back after an outage still retries before it scores without them
     retry_grace_hours: float = 3.0
     agent_service: str = ""  # the owner's agent service (its released list); empty: no account counts as an agent
+    swap_deployment: str = ""  # a Kokoah Swap deployment file to use instead of the repo's (testnets; section 17)
     watch: bool = False  # score and record every day, never submit weights
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -154,21 +157,47 @@ async def block_day(client: Any, store: Store, block: int) -> str:
     return found
 
 
+async def day_end_block(client: Any, store: Store, day: str, head: int) -> int:
+    """The day's last block (the last stamped before midnight UTC) from the validator's own node and the blocks' own
+    timestamps, the same for every validator; kept once found."""
+    key = f"day_end_block:{day}"
+    known = store.get_meta(key)
+    if known:
+        return int(known)
+
+    async def stamp(block: int) -> int:
+        info = await client.block_info(block)
+        at = getattr(info, "timestamp", None)
+        if not isinstance(at, datetime):
+            raise RuntimeError(f"no timestamp for block {block}")
+        return int(at.timestamp())
+
+    found = await block_at(stamp, int(day_end_s(day)) - 1, head, await stamp(head))
+    store.set_meta(key, str(found))
+    return found
+
+
+DAY_CANDLES = ":1h-mean"  # the mark's source when it is the day's own candles
+
+
 async def tao_usd_mark(
     hl: HyperliquidInfo, coin: str, fallback: float, start_ms: int | None = None, end_ms: int | None = None
-) -> tuple[float, str]:
+) -> tuple[float, str, float]:
     """The day's mean TAO/USD from hourly candles of the exchange's TAO perpetual (one instant could be moved; a
-    day's mean cannot be moved cheaply); the current mark, then the configured value, as fallbacks."""
+    day's mean cannot be moved cheaply); the current mark, then the configured value, as fallbacks. Also the day's
+    highest hourly close (the swap pool's safe side, section 17); the mark itself when there are no candles."""
     if start_ms is not None and end_ms is not None:
         try:
-            return mean_close(await hl.candles(coin, "1h", start_ms, end_ms)), f"hyperliquid:{coin}:1h-mean"
+            candles = await hl.candles(coin, "1h", start_ms, end_ms)
+            high = max(float(c["c"]) for c in candles if "c" in c) if candles else 0.0
+            return mean_close(candles), f"hyperliquid:{coin}{DAY_CANDLES}", high
         except Exception as exc:  # noqa: BLE001 - fall through to the spot mark
             log.warning("no TAO candles for the day: %s", exc)
     marks = await hl.mark_prices()
     if coin in marks and marks[coin] > 0:
-        return marks[coin], f"hyperliquid:{coin}:mark"
+        return marks[coin], f"hyperliquid:{coin}:mark", marks[coin]
     if fallback > 0:
-        return fallback, "fallback"
+        return fallback, "fallback", fallback
     raise RuntimeError(f"no TAO/USD mark: {coin} is not listed and no fallback is configured")
 
 
@@ -327,6 +356,8 @@ async def collect_and_score(
     agent_status: dict[str, bool] | None = None,
     agent_keys: Any = None,
     agent_http: Any = None,
+    swap_http: Any = None,
+    swap_reader: Any = None,
 ) -> DayResult:
     """Fetch everything for `day` (a completed UTC day), store it, score it, store the result."""
     start_ms, end_ms = day_bounds_ms(day)
@@ -336,6 +367,14 @@ async def collect_and_score(
     clock = now_ts if now_ts is not None else datetime.now(tz=UTC).timestamp()
     if proof_day and clock * 1000 < end_ms + params.score_after_hours * 3_600_000:
         raise NotPublished(f"{day} is scored {params.score_after_hours:g} h after it ends")
+    # the swap track (section 17): its list is waited for first, so a day it is not ready for reads nothing else
+    swap_in = None
+    if params.swap_on(day):
+        if swap_http is not None:
+            swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_http)
+        else:
+            async with httpx.AsyncClient(timeout=30) as swap_client:
+                swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_client)
     away_s = 2 * max(cfg.retry_missing_s, cfg.poll_s)
     past_deadline = clock >= retry_deadline(store, day, clock, end_ms, params, cfg.retry_grace_hours, away_s)
     lookups = Lookups()
@@ -524,9 +563,54 @@ async def collect_and_score(
     price_tao = (
         sum(p for _, p in samples) / len(samples) if samples else await mean_price_tao(client, cfg.netuid, blocks)
     )
-    tao_usd, mark_source = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
+    tao_usd, mark_source, tao_usd_high = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
     store.put_tao_mark(day, mark_source, tao_usd)
     price_usd = price_tao * tao_usd
+    # the swap pool's earnings are converted at the day's highest sampled alpha price and highest hourly TAO close:
+    # a price that moved during the day never makes a trade earn more than its cap (section 17). Only the day's own
+    # samples and candles count, so every validator converts alike: without them the day waits until the swap
+    # deadline, and after it the swap pool pays nothing that day
+    swap_price_usd = 0.0
+    swap_result = None
+    if swap_in is not None:
+        if samples and mark_source.endswith(DAY_CANDLES) and tao_usd_high > 0:
+            swap_price_usd = max(p for _, p in samples) * tao_usd_high
+        elif not swap_in.past_deadline:
+            raise NotPublished(f"{day}'s swap pool waits for the day's own price samples and TAO candles")
+
+        day_end_seats: list[MinerSeat] = []
+
+        async def seats_at_day_end() -> list[MinerSeat]:
+            at = await snapshot(client, cfg.netuid, await day_end_block(client, store, day, snap.block))
+            day_end_seats[:] = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
+            return day_end_seats
+
+        swap_result = await score_swap_day(swap_in, day, seats_at_day_end, params, swap_reader, swap_http)
+        # a hotkey swapped since the day ended (the same UID, coldkey and registration under a new hotkey) keeps the
+        # day's swap pay: it is paid to the hotkey the weights go to
+        now_at = {x.uid: x for x in snap.neurons}
+        moves: dict[str, str] = {}
+        for seat in day_end_seats:
+            cur = now_at.get(seat.uid)
+            if (
+                seat.hotkey in swap_result.scores
+                and cur is not None
+                and cur.hotkey != seat.hotkey
+                and cur.coldkey == seat.coldkey
+                and seat.registered_block
+                and (cur.block_at_registration or 0) == seat.registered_block
+            ):
+                moves[seat.hotkey] = cur.hotkey
+        earned = {old: swap_result.scores.pop(old) for old in moves}  # decided from the day's scores, never chained
+        for from_hk, to_hk in moves.items():
+            swap_result.scores[to_hk] = swap_result.scores.get(to_hk, 0.0) + earned[from_hk]
+            swap_result.record.setdefault("notes", []).append(
+                f"the day's swap pay of {from_hk} goes to its new hotkey {to_hk} (hotkey swap)"
+            )
+        if swap_price_usd <= 0:
+            swap_result.errors.append("no price samples or TAO candles of the day: the swap pool pays nothing")
+        for message in swap_result.errors:
+            store.put_error(day, None, None, "swap", message[:500])
 
     fills_by_address = by_user(fills)
     address_of_hotkey = {hk: a.address for hk, a in resolution.accepted.items() if hk in uid_of}
@@ -1214,6 +1298,8 @@ async def collect_and_score(
         positions=store.position_series(addresses, day_strings(day, params.quality_days)),
         owner_group_of=owner_group_of,
         penalized_until=store.penalties(day_index(cfg, day, params), before_day=day),
+        swap_scores=swap_result.scores if swap_result is not None else {},
+        swap_price_usd=swap_price_usd,
     )
     result = score_day(inputs, params)
     reports: list[tuple[str, int, str, str]] = []
@@ -1360,6 +1446,14 @@ async def collect_and_score(
     store.upsert_miners(miner_rows)
 
     published_json = json.loads(result_json(result, fallback_hotkey))
+    if swap_result is not None:  # only on a day the swap track is on: other days' artifacts are unchanged
+        published_json["swap"] = {
+            **swap_result.record,
+            "price_usd": swap_price_usd,
+            "earned_alpha": result.allocation.swap_earned,
+            "pool_alpha": result.allocation.swap_pool,
+            "pays_alpha": result.allocation.swap_pays,
+        }
     published_json.update(
         {
             "day": day,

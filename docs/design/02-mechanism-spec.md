@@ -8,7 +8,9 @@ by an entry test (a probabilistic Sharpe ratio of at least 0.95 over the record 
 the last 90, a longer record weighing more), a luck floor and a volume participation factor capped at $1M over 30
 days; each account is weighed on its own record.
 A miner's agent running in a cloud confidential VM with Kokoah's harness, verified by the validators themselves,
-earns 10% more skill weight (§16). Validator emissions and outside demand are out of scope.
+earns 10% more skill weight (§16). Swap miners, who fill Kokoah Swap trades, are paid first from the same pool for
+the swaps they fill: never more than those swaps earned, and never more than 20% of the pool (§17). Validator
+emissions and outside demand are out of scope.
 
 ## 0. Purpose and intention
 
@@ -33,7 +35,8 @@ goes to the buyback too; that happens outside the mechanism and never changes a 
   how much TAO (and matching alpha) is injected into the pool.
 - Registration: burn plus a minimum collateral in alpha locked on the hotkey (owner-set, `SetMinCollateral`).
 - **Fallback hotkey.** Nothing is burned in normal operation: the whole pool goes to miners. Only a day on
-  which no miner has any weight at all (no eligible fees and no skill weight) goes to the **burn hotkey**, a hotkey
+  which no miner has any weight at all (no eligible fees, no skill weight and no scored swap) goes to the **burn
+  hotkey** (with swaps but no trading weight, only the trading pool goes there, §17), a hotkey
   registered by the operator on a coldkey of its own and bound to no trader, whose alpha the operator's burn
   process destroys with `burn_alpha(hotkey, amount, netuid)`; without a registered burn hotkey that day goes to the
   owner hotkey. The owner hotkey is avoided where possible because the chain records incentive directed to owner
@@ -55,6 +58,7 @@ goes to the buyback too; that happens outside the mechanism and never changes a 
 | `g'_i` | skill score in [0, 1] (§7) | |
 | `s_i`, `v_i`, `w_i` | skill above the luck floor, volume participation, skill weight (§7a) | |
 | `A_d`, `V_d`, `S_d` | the day's miner emission, volume pool, skill pool (§5) | 2,952; 80%; 20% |
+| `W_d`, `E_d` | the day's swap pool, and what the day's scored swaps earned, in alpha (§17) | `W_d` ≤ 20% of `A_d` |
 
 ## 3. What counts, and what never counts
 
@@ -109,7 +113,7 @@ fills whose counterparty stays unnamed.
 **Recorded orders (from the UTC day 2026-12-03, spec 7.2).** The builder file has come late (more than a day) or not
 at all on some days, and holds only part of a day even when it comes, so from this day it is no longer read for
 scoring: every day is scored from the bound addresses' own histories, one hour after the day ends
-(`score_after_hours`), with every history fill that paid a builder fee of at most the configured rate a candidate. Each validator **records** every
+(`score_after_hours`; three hours while the swap track is on, §17), with every history fill that paid a builder fee of at most the configured rate a candidate. Each validator **records** every
 bound address's own order transactions all day (`userDetails` on the explorer, which lists an address's latest 300:
 `order`, `modify` and `batchModify`), reading an address again before it can have made 60 new ones at the pace of
 its last reads (every 1 to 5 minutes), and from its first published binding on, so a new miner is recorded before its
@@ -213,19 +217,27 @@ earliest (a day closed by announcement included, §14). Scalpers and market make
 the fee is the same on every order, so a dollar of maker fees is worth exactly a dollar of taker fees to the
 subnet's revenue, and the credit says so.
 
-## 5. The two pools
+## 5. The pools
 
 ```
 A_d   = 0.41 × 7,200 = 2,952 alpha           the day's miner emission
-S_d   = 0.20 × A_d   (590.4 alpha)           skill pool, when anyone has skill weight; otherwise 0
-V_d   = A_d − S_d    (2,361.6 alpha)         volume pool
+W_d   = min(0.20 × A_d, E_d)                 swap pool, first (§17); 0 when no swap scored
+T_d   = A_d − W_d                            trading pool
+S_d   = 0.20 × T_d   (590.4 alpha, no swaps) skill pool, when anyone has skill weight; otherwise 0
+V_d   = T_d − S_d    (2,361.6 alpha)         volume pool
 volume_pay_i = V_d × Φ̂_i / Σ_j Φ̂_j            over eligible miners (§9a)
 skill_pay_i  = S_d × w_i / Σ_j w_j             over miners with skill weight (§7a)
-pay_i        = volume_pay_i + skill_pay_i
+swap_pay_i   = W_d × q_i / Σ_j q_j             over swap miners, by swap score q (§17)
+pay_i        = volume_pay_i + skill_pay_i + swap_pay_i
 ```
 
+The swap pool comes first and takes only what the day's swaps earned, up to 20% of the day's pool; whatever swap
+miners do not earn stays in the trading pool, which is split exactly as below. One UID can earn all three kinds of
+pay.
+
 Nobody with skill weight: the skill pool joins the volume pool. Nobody with eligible fees but someone with skill
-weight: the skill pool takes the whole pool. Nobody with any weight: the day goes to the fallback hotkey (§1).
+weight: the skill pool takes the whole trading pool. Nobody with any weight: the trading pool goes to the fallback
+hotkey (§1), and so does the whole day when no swap scored either.
 
 **A day without trading (from 2026-11-30).** A day on which no eligible miner has any volume weight (nobody traded
 and no earlier credit is left) pays the volume pool by the last day from 2026-11-30 on that had trading: each
@@ -439,6 +451,10 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 | data plane | the address's own fill history, merged with the builder file on the second; history-only fills count when their order is confirmed as the address's own order with Kokoah's builder (explorer); no file 8 h after the day and no builder fee in the bound addresses' histories: scored at once; otherwise no file 12 h after the day: scored from the histories. From 2026-12-03 (7.2): scored 1 h after the day from the histories alone, each fill proven from the address's order transactions recorded through the day; the file only compared |
 | migration | once per 60 days, signed by old address, new address and hotkey; skill smoothing, pay history and penalties carry over, credit and qualification start from zero, the entry test's record starts with the new address |
 | agents | sealed machines on Google Cloud Confidential Space running an approved harness image; checked daily by each validator (§16) |
+| swap pool | first from the day's pool: `W_d = min(20% × A_d, E_d)`, shared by swap score; nothing of it burned; off until the swap track's start day (§17) |
+| swap scores | size × 0.225% × speed (up to 1.5, falling to 1 over 120 s); 0 for a fill more than 2% worse than the pool after the fee, a fee under 0.75%, or a coin validators do not price; 2 USD of emission per scored USD, at the day's highest sampled alpha price (at most 0.675% of a trade's size, below its 0.75% fee) |
+| swap window | the UTC day of the trade's Bittensor lock; every leg completed within 2 h after the day; scored 3 h after the day; Kokoah Swap's list waited for until 9 h after it |
+| swap trades | Kokoah Swap's daily list plus miners' signed additions of their own fills (at most 5 a day per hotkey, 20 trades each), every entry checked on chain, both locks in the day; each trade and each of its two locks counted once |
 | buyback | the collected fees, on the owner's cadence, by `add_stake_burn` |
 | owner share | `owner_cut_auto_lock_enabled` on |
 | emission split | miner 41%, owner 18% (locked), validators 41% (the chain's default) |
@@ -452,6 +468,12 @@ to A. A is paid 1,771.2 alpha, B 1,180.8; nothing is burned.
 **An agent beside a human.** Two traders pass the entry test with the same `s × v`; one trades through a verified
 sealed-machine agent. Skill weights 1.1 and 1.0: the agent takes 52.4% of the skill pool, the human 47.6%; the
 volume pool is split by fees alone.
+
+**Swap miners beside traders (§17).** Alpha at $2. Swap miners fill $200,000 of Kokoah Swap trades in a day, at an
+average speed factor of 1.25: they score $562.50 and earn `E_d` = $1,125 of emission, 562.5 alpha, under the 20%
+ceiling (590.4 alpha). They are paid 562.5 alpha by their scores; the trading pool is 2,389.5 alpha, 80% volume and
+20% skill as usual. On a day with $1,000,000 of fills they would earn 2,812.5 alpha: the swap pool stops at 590.4,
+and the trading pool keeps 2,361.6. On a day without swaps the trading pool is the whole 2,952.
 
 ## 14. Account switching and migration
 
@@ -625,3 +647,109 @@ agent_i    = answer names this subnet, hotkey, account and the committed fingerp
 Only a day on which all of these hold gives the agent bonus (§7a). The validator relies on neither the operator
 nor the miner for the machine itself: the token is Google's, the image digest is public, and the challenge is its
 own. Only machines attested by Google are accepted.
+
+## 17. The swap track
+
+Kokoah Swap lets people and agents swap coins they hold on Ethereum, Base, Arbitrum and BNB Chain (USDC, USDT, DAI,
+ETH, BNB) for TAO, any subnet's alpha or Gamma, and back. Every trade settles with two hash locks under one hash:
+`HashEscrow` on the outside chain and `HashPayIn` on Bittensor's EVM; no key can move a customer's funds. Swap
+miners fill the trades: they win a sealed quote auction at Kokoah Swap's gateway and fill with their own funds. A
+fee of 0.75% of every trade goes to Kokoah's treasury. The swap track counts from its start day (`swap_from`, set by
+the release that switches it on); before it, every pool and weight is exactly as without it.
+
+**Who is a swap miner.** An EVM address whose mapped account (`blake2_256("evm:" ‖ address)`, the chain's own
+mirror of the address) is the coldkey of a UID on the subnet. The subnet is read as it stands at the day's last block
+(found on the validator's own node by the blocks' timestamps), so every validator finds the same seats whenever it
+scores. A fill pays that coldkey's UID registered at or before
+the block of the trade's Bittensor lock (the earliest such registration, then the lowest UID): a seat registered
+after the fill, a deregistered seat, or a seat reused by another coldkey is never paid for it. After a coldkey swap,
+the fills that count are those of the new coldkey's mapped address. A hotkey swapped after the day ends (the same UID,
+coldkey and registration) keeps the day's swap pay. Swap miners need no binding.
+
+**The swap pool (§5).**
+
+```
+q_t   = size_t × 0.00225 × speed_t                          a settled trade's score (USD)
+speed = 1 + 0.5 × max(0, 1 − s / 120)                       s: seconds from the customer's lock to the filler's
+E_d   = 2 × Σ_t q_t / p_swap                                what the day's scored swaps earned (alpha)
+W_d   = min(0.20 × A_d, E_d)                                the swap pool, shared by Σ q per UID
+```
+
+`size_t` is the USD value of the coin locked on the outside chain (the customer's coin in a pay-in, the filler's in
+a cash-out), at its lock. A trade scores 0 when: it did not pay the full 0.75% fee; what the customer got is more
+than 2% worse than the pool after the fee; or its coin is not one validators price. A better price than the pool
+changes nothing: the gateway gives each order to the best quote. Purchases and sales score alike. `p_swap` is the
+day's highest sampled pool rate (the 20 blocks of `p_d`, §2) times the day's highest hourly TAO/USD close (the same
+candles as the day's mean): a price that moved during the day never pays more than the cap. Only the day's own
+samples and candles count; without them the day waits until 9 hours after it, and then the swap pool pays nothing
+that day. A trade therefore earns at most `2 × 1.5 × 0.225% = 0.675%` of its size in alpha at `p_swap`, below the
+0.75% fee it paid; the parameters are refused otherwise. Trading with oneself loses money unless alpha's price rises
+by more than about 10% before the alpha is sold, which no one can count on. Whatever swap miners do not earn stays
+in the trading pool; nothing of the swap pool is burned.
+
+**Pay-in and cash-out.** In a pay-in the customer's outside lock pays the filler, and the filler's Bittensor lock
+delivers TAO, alpha or Gamma to the customer; in a cash-out the customer's Bittensor lock delivers TAO or alpha to the
+filler's coldkey, and the filler's outside lock pays the customer. When the addresses fit both roles (one address
+on both sides), whoever locked first is the customer; in the same second, the filler's lock is the one that runs
+longer (a filler always locks until after the customer's deadline, which the customer checks), and equal deadlines
+score nothing. What the customer got is compared with the pool at the customer's lock, after the fee:
+
+```
+pay-in    delivered  vs  simSwapTaoForAlpha / simMintGamma / TAO of (size × (1 − 0.0075) / TAO_USD)
+          at the last Bittensor block at or before the customer's outside lock
+cash-out  coin paid to the customer (USD)  vs  (simSwapAlphaForTao(alpha) or the TAO) × TAO_USD × (1 − 0.0075)
+          at the customer's Bittensor lock
+```
+
+**The day.** A trade belongs to the UTC day of its Bittensor lock's block, and counts only when its outside lock is
+stamped in that day too (a lock, and the one fee it paid, count on one day only: a trade whose two locks are on both
+sides of midnight does not score), and both legs completed (the outside lock claimed, the Bittensor lock delivered)
+in blocks stamped within 2 hours after that day ends. While the track is on, the whole day, trading included, is
+scored 3 hours after it ends (not 1, §3). Only final blocks are read. Every validator that can read every entry
+gets the same result whenever it runs. Only reads that still fail can differ between validators: a list entry 9
+hours after the day, an addition at once, and a day whose own price samples or TAO candles are still missing 9 hours
+after it (its swap pool then pays nothing). Each is recorded.
+
+**Finding the trades.** Validators do not scan whole chains.
+
+- **Kokoah Swap's list.** Each UTC day's settled trades, published at a fixed URL (in the release):
+  `{"version": 1, "day": "YYYY-MM-DD", "trades": [{"id", "filler", "chain", "lock_tx", "claim_tx",
+  "bittensor_lock_tx", "bittensor_deliver_tx"}]}`: the trade's hash, the filler's address, the outside chain, and
+  the transactions of the outside lock and its claim and of the Bittensor lock and its delivery. It is waited for
+  until 9 hours after the day; after that the day is scored without it.
+- **Miners' additions.** A swap miner adds trades the list misses, in the same fields, until the day is scored:
+  `kokoah-subnet swap add` signs `kokoah-swap-add-1 day=<day> trades=<sha256 of the trades' JSON> hotkey=<ss58>
+  time=<unix ms>` with its hotkey and sends it to the subnet's service, which serves every addition to validators
+  (`GET /swap/additions/<day>`). At most 5 additions a day per hotkey, 20 trades each, each trade with exactly the
+  list's 7 fields. Validators keep only additions the hotkey signed while registered (at the day's last block), by
+  the time the day is scored, and of them only the signer's own fills (the filler's mapped account is the hotkey's
+  coldkey). An addition that cannot be read scores 0 at once: miners' additions never hold the day.
+
+**The checks**, for every entry wherever it came from (`src/kokoah_subnet/validator/swap.py`): the four
+transactions succeeded and are in final blocks (each receipt checked against its block's hash and transactions);
+they carry the events of the configured contracts (`Locked` and `Claimed` of
+`HashEscrow`, `Locked` and `Delivered` of `HashPayIn`); both locks are under the trade's hash; the claim and the
+delivery are of those very locks; the entry's filler is the one paid; the full fee was paid; the coin is scored and
+priced. An entry that fails any check, or whose chain answers cannot be decoded (a call the chain refuses is an
+answer too), scores 0: a wrong list or a false addition can never pay a fake trade. Each trade (its hash, and each of
+its two locks) counts once, for the first entry that passes, so one trade is never paid twice; an exact repeat of an
+entry is not read again. A list entry's read that fails is retried until 9 hours after the day; after that the entry
+scores 0 and the gap is recorded.
+
+**Prices.** TAO/USD at a Bittensor block is the chain's own accepted price (`TaoUsdPrice`), fed within 300 blocks;
+otherwise the trade is not scored. A coin with a price feed is priced by the feed's round in force at its lock, no
+older than an hour (or the feed's own limit in the settings), read from the feed's recorded rounds at the latest
+block, in the feed's current phase or an earlier one. A stablecoin without a feed counts as
+1 USD. If such a coin lost its peg, a trade in it would be counted above its worth: the margin between 0.675% and
+the 0.75% fee absorbs a depeg of up to about 10%; a coin that loses more is removed from the scored coins by a
+release.
+
+**Reads.** Free public endpoints only: each chain's own endpoint and community fallbacks, paced and retried. A
+trade takes a few receipt and block reads on each chain; no past-block state is read on the outside chains. Each
+endpoint's chain id is checked before it is used (an endpoint of another chain is skipped), a malformed answer is
+asked of the next endpoint, and "no such transaction" is taken only when every endpoint of the chain says so. The past
+blocks read are Bittensor's (the pool and TAO/USD at the customer's lock), from a public archive endpoint.
+
+**Settings, agreed by all validators (in the release):** for each chain its id and endpoints, the `HashEscrow`
+address and deployment block, the scored coins (address, symbol, decimals) and their price feeds; Bittensor's endpoints and the
+`HashPayIn` address; the list's URL and the additions' URL (`src/kokoah_subnet/validator/swap_deployments.json`).

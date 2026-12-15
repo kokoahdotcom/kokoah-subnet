@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 
 from kokoah_subnet.mechanism import DEFAULT, allocate, ema
 from kokoah_subnet.mechanism.skill import skill_factor, skill_raw
@@ -19,6 +20,7 @@ from kokoah_subnet.mechanism.skillpool import (
     skill_weight,
     volume_factor,
 )
+from kokoah_subnet.mechanism.swap import SwapTrade, swap_emission_alpha, swap_scores
 
 P = DEFAULT
 A = P.miner_pool_alpha
@@ -139,6 +141,42 @@ def agent_bonus() -> None:
     print(f"      s(0.25) = {adjusted_skill(0.25, P)}, v($500k) = {volume_factor(5e5, P)}")
 
 
+def swap_pool() -> None:
+    print("6. The swap pool (section 17): first, at most what the swaps earned and 20%; nothing burned")
+    on = replace(P, swap_from="2026-01-01")
+    rng = random.Random(6)
+    worst_paid, worst_cap = 0.0, 0.0
+    for _ in range(2000):
+        vol = {f"m{i}": rng.random() * 1000 for i in range(rng.randint(1, 30))}
+        swaps = {f"s{i}": rng.random() * rng.choice((1, 100, 10_000)) for i in range(rng.randint(1, 10))}
+        price = rng.uniform(0.2, 20)
+        earned = swap_emission_alpha(swaps, price, on)
+        alloc = allocate(vol, {}, price, on, None, swaps, earned)
+        worst_paid = max(worst_paid, abs(alloc.paid_alpha - A))
+        worst_cap = max(worst_cap, abs(alloc.swap_pool - min(0.2 * A, earned)))
+    check("paid = pool on 2,000 random days with swaps", worst_paid < 1e-6, f"worst gap {worst_paid:.2e} alpha")
+    check("W = min(20% of A, E)", worst_cap < 1e-6, f"worst gap {worst_cap:.2e} alpha")
+    off = allocate({"a": 3.0, "b": 1.0}, {"b": 0.5}, 2.0, P)
+    check("no swaps: the pools are today's", allocate({"a": 3.0, "b": 1.0}, {"b": 0.5}, 2.0, on, None, {}, 0.0) == off)
+    most = on.swap_most_per_usd
+    check("a trade earns at most 0.675% of its size, below its 0.75% fee", most < on.swap_fee_bps / 1e4, f"{most:.4%}")
+    worst = 0.0
+    for _ in range(2000):
+        size, price = rng.uniform(1, 1e6), rng.uniform(0.01, 100)
+        t = SwapTrade("x", "pay_in", "f", "s", size, rng.uniform(-0.02, 0.2), rng.uniform(0, 300), True)
+        worst = max(worst, swap_emission_alpha(swap_scores([t], on), price, on) * price / size)
+    check("trading with oneself loses money on 2,000 random trades", worst < on.swap_fee_bps / 1e4, f"most {worst:.4%}")
+    one = allocate({"m": 1.0}, {}, 2.0, on, None, {"x": 90.0, "y": 10.0}, 50.0).swap_pays["x"]
+    split = allocate({"m": 1.0}, {}, 2.0, on, None, {"x1": 45.0, "x2": 45.0, "y": 10.0}, 50.0).swap_pays
+    check("splitting a filler across UIDs pays the same", abs(split["x1"] + split["x2"] - one) < 1e-9)
+    small = swap_emission_alpha({"s": 200_000 * on.swap_reward_rate * 1.25}, 2.0, on)
+    big = swap_emission_alpha({"s": 1_000_000 * on.swap_reward_rate * 1.25}, 2.0, on)
+    print(
+        f"      worked example: $200k of fills earn {small:.1f} alpha (under 20% = {0.2 * A:.1f}); $1M earns {big:.1f}"
+    )
+    check("worked example: $200k paid in full, $1M capped", small < 0.2 * A < big and abs(small - 562.5) < 1e-6)
+
+
 def main() -> int:
     for f in (
         pool_conservation,
@@ -146,6 +184,7 @@ def main() -> int:
         entry_rates,
         luck_weight,
         agent_bonus,
+        swap_pool,
     ):
         f()
         print()

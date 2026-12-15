@@ -15,6 +15,10 @@ sealed machines fetch it, and where they keep their account key encrypted with t
                                                  on chain has named
     GET  /unlinks[?address=][&after=&limit=]     every unlink accepted, oldest received first, in pages, for
                                                  validators (they check each signature)
+    POST /swap/additions                         a swap miner's trades a day's Kokoah Swap list missed, signed by
+                                                 its hotkey (spec section 17), until the day's swaps are scored
+    GET  /swap/additions/{day}                   every addition of the day, for validators (they check each
+                                                 signature and each trade on chain)
 
 A submission's id is the sha256 of the stored bytes (encrypted or not), so a machine can check it fetched exactly
 what was submitted. A plain bundle is checked here (a zip with an entry.py, safe paths, within the size limits) and
@@ -34,6 +38,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import math
 import os
@@ -42,6 +47,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +58,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -74,6 +80,8 @@ from sqlalchemy import (
 from starlette.concurrency import run_in_threadpool
 
 from ..binding.unlink import Unlink, unlink_message
+from ..mechanism.params import DEFAULT
+from ..validator.swap import ENTRY_KEYS, MAX_ADDITION_TRADES, MAX_ADDITIONS, addition_message, parse_entry
 from .bundle import MAX_BUNDLE_BYTES, check_zip, is_encrypted
 from .keystore import PERMIT_DAYS, parse_permit, release_message, restore_digest, start_message, store_digest
 
@@ -128,6 +136,16 @@ unlinks = Table(  # every unlink accepted: a linked address ended its link to a 
     Column("signature", String(200), nullable=False),
     Column("received_at", Float, nullable=False),
 )
+swap_additions = Table(  # swap miners' signed additions of Kokoah Swap trades a day's list missed (section 17)
+    "swap_additions",
+    metadata,
+    Column("signature", String(200), primary_key=True),
+    Column("hotkey", String(64), nullable=False, index=True),
+    Column("day", String(10), nullable=False, index=True),
+    Column("time_ms", BigInteger, nullable=False),
+    Column("trades", Text, nullable=False),  # the signed list, as JSON
+    Column("received_at", Float, nullable=False),
+)
 linked = Table(  # every link a binding on chain has named (hotkey and address): the links an unlink can end
     "subnet_links_seen",
     metadata,
@@ -176,6 +194,7 @@ def unwrap_blob(wrap_key: bytes | None, stored: bytes, address: str) -> bytes:
 
 
 SIGNED_REQUEST_WINDOW_MS = 300_000
+MAX_ADDITION_BYTES = 32_768  # a swap addition: at most 20 trades of 7 short fields
 UNLINK_WINDOW_MS = 600_000  # an unlink's time must be this close to the service's clock (wallets can be slow)
 SS58_CHARS = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 
@@ -225,6 +244,14 @@ class Restore(BaseModel):
 class Release(BaseModel):
     time_ms: int
     signature: str  # EIP-191 signature of `release_message` by the master address
+
+
+class SwapAddition(BaseModel):
+    hotkey: str
+    day: str
+    trades: list[dict[str, Any]]
+    time_ms: int
+    signature: str  # the hotkey's signature of `addition_message`
 
 
 class UnlinkRequest(BaseModel):
@@ -829,6 +856,89 @@ def create_app(
         last = rows[-1] if len(rows) == limit else None
         cursor = f"{last.received_at!r}|{last.hotkey}|{last.address}" if last is not None else None
         return {"unlinks": [unlink_row(r) for r in rows], "next": cursor}
+
+    def swap_day_window(day: str) -> tuple[float, float]:
+        """When a day takes additions: from its start until its swaps are scored (section 17)."""
+        try:
+            start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="day is YYYY-MM-DD") from None
+        return start, start + 86_400 + DEFAULT.swap_score_after_hours * 3600
+
+    @app.post("/swap/additions")
+    async def swap_add(request: Request) -> dict[str, Any]:
+        """A swap miner's trades the day's list missed, signed by its hotkey. Validators check each signature and
+        each trade on chain: nothing here is trusted. The body is capped before it is read."""
+        if netuid is None:
+            raise HTTPException(status_code=503, detail="this service serves no subnet")
+        try:
+            size = int(request.headers.get("content-length", ""))
+        except ValueError:
+            raise HTTPException(status_code=411, detail="the request's length is required") from None
+        if not 0 < size <= MAX_ADDITION_BYTES:
+            raise HTTPException(status_code=413, detail=f"an addition is at most {MAX_ADDITION_BYTES} bytes")
+        try:
+            body = SwapAddition.model_validate_json(await request.body())
+        except ValidationError:
+            raise HTTPException(status_code=400, detail="not an addition") from None
+        return await run_in_threadpool(add_swap_trades, body)
+
+    def add_swap_trades(body: SwapAddition) -> dict[str, Any]:
+        hk = check_hotkey(body.hotkey)
+        opens, closes = swap_day_window(body.day)
+        now_ms = clock() * 1000
+        if not opens * 1000 <= now_ms < closes * 1000 or body.time_ms > closes * 1000:
+            raise HTTPException(status_code=403, detail=f"{body.day} does not take additions now")
+        if abs(now_ms - body.time_ms) > SIGNED_REQUEST_WINDOW_MS:
+            raise HTTPException(status_code=400, detail="the time is not within 5 minutes of now: sign again")
+        if not 0 < len(body.trades) <= MAX_ADDITION_TRADES or len(body.signature) > 200:
+            raise HTTPException(status_code=400, detail=f"give 1 to {MAX_ADDITION_TRADES} trades and one signature")
+        for i, t in enumerate(body.trades):
+            try:
+                if set(t) != set(ENTRY_KEYS):
+                    raise ValueError(f"a trade has exactly the fields {', '.join(ENTRY_KEYS)}")
+                parse_entry(t, "check")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"trade {i}: {exc}") from None
+        if not verify(addition_message(body.day, hk, body.trades, body.time_ms), body.signature, hk):
+            raise HTTPException(status_code=403, detail="not signed by the hotkey")
+        require_registered(hk)
+        with engine.begin() as c:
+            used = c.execute(
+                select(func.count())
+                .select_from(swap_additions)
+                .where(swap_additions.c.hotkey == hk, swap_additions.c.day == body.day)
+            ).scalar_one()
+            if used >= MAX_ADDITIONS:
+                raise HTTPException(status_code=429, detail=f"{MAX_ADDITIONS} additions a day per hotkey")
+            if c.execute(
+                select(swap_additions.c.signature).where(swap_additions.c.signature == body.signature)
+            ).first():
+                raise HTTPException(status_code=409, detail="this addition was sent already")
+            c.execute(
+                insert(swap_additions).values(
+                    signature=body.signature, hotkey=hk, day=body.day, time_ms=body.time_ms,
+                    trades=json.dumps(body.trades, sort_keys=True, separators=(",", ":")), received_at=clock(),
+                )
+            )  # fmt: skip
+        return {"accepted": len(body.trades), "day": body.day}
+
+    @app.get("/swap/additions/{day}")
+    def swap_additions_of(day: str) -> dict[str, Any]:
+        """Every addition accepted for `day`, oldest first; complete once the day stops taking them."""
+        swap_day_window(day)
+        with engine.connect() as c:
+            rows = c.execute(
+                select(swap_additions).where(swap_additions.c.day == day).order_by(swap_additions.c.received_at)
+            ).all()
+        return {
+            "day": day,
+            "additions": [
+                {"hotkey": r.hotkey, "day": r.day, "trades": json.loads(r.trades), "time_ms": r.time_ms,
+                 "signature": r.signature}
+                for r in rows
+            ],
+        }  # fmt: skip
 
     @app.get("/key-store/released")
     def released() -> dict[str, list[dict[str, Any]]]:

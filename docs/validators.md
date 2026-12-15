@@ -86,7 +86,7 @@ read it. Without a database URL the validator uses a SQLite file in its data dir
 | `--network` | `finney` | The Bittensor network. |
 | `--netuid` | `39` | The subnet. |
 | `--builder` | `0x43ccc0618e4358494f87a4b8699230203dc4ab67` | Kokoah's builder address: whose builder fills are scored. |
-| `--burn-hotkey` | optional, unset by default | The subnet's burn hotkey. A day on which no miner has any weight goes to it; unset, to the owner hotkey. Every validator uses the same setting. |
+| `--burn-hotkey` | optional, unset by default | The subnet's burn hotkey. A day on which no trader has any weight sends the traders' part to it (all of it when no swap miner earned either); unset, to the owner hotkey. Every validator uses the same setting. |
 | `--agent-service` | `https://api.kokoah.com/miners` | The subnet's service: the released agent keys and the unlinks signed by linked addresses. Without it, no account counts as a verified agent and no unlink is applied. |
 | `--data-dir` | a directory | Cached builder files and local state. |
 | `--db-url` | default `$KOKOAH_SUBNET_DB_URL` | The record; SQLite in `--data-dir` when unset. A record serves one subnet: the validator refuses one made on another network or netuid. |
@@ -97,6 +97,8 @@ read it. Without a database URL the validator uses a SQLite file in its data dir
 | `--tao-usd-fallback` | a price | TAO/USD used only if the exchange lists no TAO perpetual. |
 | `--poll-seconds` | default `60` | How often the loop wakes up. |
 | `--watch` | | Score and record every day, never submit weights: to follow the subnet before or without a permit. |
+| `--swap-deployment` | default `$KOKOAH_SWAP_DEPLOYMENT`, unset | Test networks only: a Kokoah Swap deployment file to read instead of the release's (spec §17). On mainnet leave it unset: the release carries the deployment every validator uses. |
+| `--swap-from` | test networks only | Switch the swap track on from this day, to test it; refused on `finney`, where a release switches it on. |
 
 ## 6. Run
 
@@ -231,8 +233,21 @@ All times are UTC.
    that were open by then need a stricter proof. The recorder runs beside the loop and never holds up the weights,
    and forgets what is older than 45 days. A validator records from the moment it runs, so keep it running: a
    validator down for a while during heavy trading may count less of a busy account's day than the others.
-4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, and the two
-   rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
+4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, the swap pool and the two
+   trading rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
+
+   **The swap track** (spec §17, from its start day). The day is scored no sooner than 03:00 UTC. The validator
+   fetches Kokoah Swap's list of the day's trades and the miners' signed additions from the subnet's service, and
+   checks every entry on the chains: receipts and blocks from each chain's free public endpoints (Ethereum, Base,
+   Arbitrum, BNB Chain and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for coin
+   prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
+   endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
+   the same for every validator. A missing list, an unreachable service, a list entry that cannot be read, or the
+   day's own alpha price samples and TAO candles still missing are waited for until 09:00 UTC; after that the day is
+   scored with what could be read (without the day's prices, the swap pool pays nothing), and each gap is recorded as
+   a `swap` error. A miner's addition that cannot be read scores nothing at once. The subnet's seats at the day's last
+   block are read from the validator's own node. The day's artifact has a `swap` section: every entry, its checks and
+   score, and the swap pool.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long
    scoring pass runs: scoring runs beside the loop, on a connection of its own. The SDK follows the subnet's
    settings, including commit-reveal.
