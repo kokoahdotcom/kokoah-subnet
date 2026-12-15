@@ -336,14 +336,15 @@ customer's, it counts when it runs longer than the customer's lock, as the swap 
 swaps are scored and paid with the next day, at 01:00 UTC the day after that. One UID can earn both as a trader and
 as a swap miner.
 
-**Which UID is paid.** The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if
-the coldkey has several). A fill made before the UID was registered, after it was deregistered, or by a seat's earlier
-owner is never paid. After a coldkey swap, fill from the address whose mirror is the new coldkey.
+**Which UID is paid.** Stay registered until the next day's weights are set: pay for a seat that is gone by then is
+lost. The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if the coldkey has
+several). A fill made before the UID was registered, after it was deregistered, or by a seat's earlier owner is never
+paid. After a coldkey swap, fill from the address whose mirror is the new coldkey.
 
 **A trade the daily list missed.** Validators find each day's trades in Kokoah Swap's daily list. If one of yours is
-missing, add it before it is scored (01:00 UTC two days after the trade's day), signed by your hotkey, with the trade's hash and the hashes of its
-four transactions (the lock and the claim on the outside chain, the lock and the delivery on Bittensor), in a JSON
-list:
+missing, add it before it is scored (01:00 UTC two days after the trade's day), signed by your hotkey, with the trade's
+hash and the hashes of its four transactions (the lock and the claim on the outside chain, the lock and the delivery on
+Bittensor), in a JSON list. After a hotkey swap, sign with the new hotkey:
 
 ```sh
 cat > trades.json <<'JSON'

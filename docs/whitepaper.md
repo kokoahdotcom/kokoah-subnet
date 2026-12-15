@@ -191,12 +191,12 @@ into later days. Before then the credit was smoothed (30% of a day's fees counte
 after, and so on); what was still due of it is paid alongside the new days' credit, 30% less each day, from 30
 November to 13 December, and is gone from 14 December.
 
-**The swap reward.** Swap miners are paid first. A settled swap scores its size times 0.225%, up to 50% more for a
-miner that fills at once, and earns two dollars of emission per dollar scored: at most 0.675% of its size at the
-day's price, less than the 0.75% fee the trade pays, so swapping with oneself loses money. A fill more than 2% worse than the
-market after the fee scores nothing. Each day's swaps are paid with the next day: the swap miners together receive
-what they earned, at most 20% of that day's miner emission, shared by their scores; whatever they do not earn stays with the traders, and nothing of
-it is burned. The rewards below share what remains (all of it on a day without swaps).
+**The swap reward.** Swap miners are paid first. A settled swap scores its size times 0.225%, up to 50% more for a miner
+that fills at once, and earns two dollars of emission per dollar scored: at most 0.675% of its size at the day's price,
+less than the 0.75% fee the trade pays, so swapping with oneself loses money. A fill more than 2% worse than the market
+after the fee scores nothing. Each day's swaps are paid with the next day: the swap miners together receive what they
+earned, at most 20% of that day's miner emission, shared by their scores; whatever they do not earn stays with the
+traders, and nothing of it is burned. The rewards below share what remains (all of it on a day without swaps).
 
 **The volume reward.** Four fifths of the day's miner emission is shared among eligible miners in proportion to their
 fee credit of the day: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
