@@ -58,7 +58,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -81,7 +81,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..binding.unlink import Unlink, unlink_message
 from ..mechanism.params import DEFAULT
-from ..validator.swap import MAX_ADDITION_TRADES, MAX_ADDITIONS, addition_message, parse_entry
+from ..validator.swap import ENTRY_KEYS, MAX_ADDITION_TRADES, MAX_ADDITIONS, addition_message, parse_entry
 from .bundle import MAX_BUNDLE_BYTES, check_zip, is_encrypted
 from .keystore import PERMIT_DAYS, parse_permit, release_message, restore_digest, start_message, store_digest
 
@@ -194,6 +194,7 @@ def unwrap_blob(wrap_key: bytes | None, stored: bytes, address: str) -> bytes:
 
 
 SIGNED_REQUEST_WINDOW_MS = 300_000
+MAX_ADDITION_BYTES = 32_768  # a swap addition: at most 20 trades of 7 short fields
 UNLINK_WINDOW_MS = 600_000  # an unlink's time must be this close to the service's clock (wallets can be slow)
 SS58_CHARS = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 
@@ -865,11 +866,24 @@ def create_app(
         return start, start + 86_400 + DEFAULT.swap_score_after_hours * 3600
 
     @app.post("/swap/additions")
-    def swap_add(body: SwapAddition) -> dict[str, Any]:
+    async def swap_add(request: Request) -> dict[str, Any]:
         """A swap miner's trades the day's list missed, signed by its hotkey. Validators check each signature and
-        each trade on chain: nothing here is trusted."""
+        each trade on chain: nothing here is trusted. The body is capped before it is read."""
         if netuid is None:
             raise HTTPException(status_code=503, detail="this service serves no subnet")
+        try:
+            size = int(request.headers.get("content-length", ""))
+        except ValueError:
+            raise HTTPException(status_code=411, detail="the request's length is required") from None
+        if not 0 < size <= MAX_ADDITION_BYTES:
+            raise HTTPException(status_code=413, detail=f"an addition is at most {MAX_ADDITION_BYTES} bytes")
+        try:
+            body = SwapAddition.model_validate_json(await request.body())
+        except ValidationError:
+            raise HTTPException(status_code=400, detail="not an addition") from None
+        return await run_in_threadpool(add_swap_trades, body)
+
+    def add_swap_trades(body: SwapAddition) -> dict[str, Any]:
         hk = check_hotkey(body.hotkey)
         opens, closes = swap_day_window(body.day)
         now_ms = clock() * 1000
@@ -881,6 +895,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"give 1 to {MAX_ADDITION_TRADES} trades and one signature")
         for i, t in enumerate(body.trades):
             try:
+                if set(t) != set(ENTRY_KEYS):
+                    raise ValueError(f"a trade has exactly the fields {', '.join(ENTRY_KEYS)}")
                 parse_entry(t, "check")
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"trade {i}: {exc}") from None

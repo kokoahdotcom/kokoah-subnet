@@ -3,8 +3,8 @@
 Free public endpoints only: each chain's own endpoint first, then community ones as fallbacks. Calls are paced per
 endpoint and retried with a growing pause on limits, timeouts and server errors; another endpoint is tried when one
 keeps failing. A lookup that every endpoint answers with nothing (an unknown transaction) is an answer, not a
-failure, but one endpoint's nothing is checked against the others first, so a lagging endpoint cannot hide a
-transaction.
+failure: one endpoint's nothing is checked against every other, and is taken only when all of them say so, so a
+lagging or failing endpoint cannot hide a transaction. Each endpoint's chain id is checked once before it is used.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ class Rpc:
         attempts: int = 3,
         backoff_s: float = 1.0,
         timeout_s: float = 20.0,
+        chain_id: int | None = None,
     ) -> None:
         if not urls:
             raise ValueError(f"no endpoint for {name}")
@@ -48,6 +49,8 @@ class Rpc:
         self.attempts = attempts
         self.backoff_s = backoff_s
         self.timeout_s = timeout_s
+        self.chain_id = chain_id
+        self._chain_ok: set[str] = set()
         self._last: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
@@ -70,7 +73,20 @@ class Rpc:
             self._last[url] = time.monotonic()
 
     async def _once(self, url: str, method: str, params: list[Any]) -> Any:
-        """The result from one endpoint, retried on limits and transient failures; ReadError when it gives up."""
+        """The result from one endpoint, retried on limits and transient failures; ReadError when it gives up, or
+        when the endpoint serves another chain than the configured one."""
+        if self.chain_id is not None and url not in self._chain_ok:
+            served = await self._raw(url, "eth_chainId", [])
+            try:
+                ok = isinstance(served, str) and int(served, 16) == self.chain_id
+            except ValueError:
+                ok = False
+            if not ok:
+                raise ReadError(f"{self.name} {url}: serves chain {served}, not {self.chain_id}")
+            self._chain_ok.add(url)
+        return await self._raw(url, method, params)
+
+    async def _raw(self, url: str, method: str, params: list[Any]) -> Any:
         last: Exception | None = None
         for attempt in range(self.attempts):
             if attempt:
@@ -108,28 +124,31 @@ class Rpc:
 
     async def call(self, method: str, params: list[Any], confirm_null: bool = False) -> Any:
         """The first endpoint's answer, the next endpoint when one gives up. With `confirm_null`, a null answer is
-        asked of every other endpoint too, and is returned only when none has more (at least one answered)."""
+        asked of every other endpoint too, and is returned only when every endpoint answered null: a null beside an
+        endpoint that failed is a ReadError (tried again later)."""
         errors: list[str] = []
-        answered = False
+        nulls = 0
         for url in self.urls:
             try:
                 result = await self._once(url, method, params)
             except ReadError as exc:
                 errors.append(str(exc))
                 continue
-            answered = True
             if result is None and confirm_null:
+                nulls += 1
                 continue
             return result
-        if answered:
+        if nulls and not errors:
             return None
         raise ReadError("; ".join(errors)[-600:] or f"{self.name}: no endpoint")
 
 
 class Reverted(RuntimeError):
-    """The node ran the call and it reverted: an answer about the chain, not a read failure."""
+    """The node ran the call and it reverted or failed in the EVM (a precompile's error included): an answer about
+    the chain, not a read failure."""
 
 
 def _reverted(message: str, err: Any) -> bool:
     code = err.get("code") if isinstance(err, dict) else None
-    return code == 3 or "revert" in message.lower()
+    text = message.lower()
+    return code == 3 or "revert" in text or text.startswith("evm error") or "vm execution error" in text

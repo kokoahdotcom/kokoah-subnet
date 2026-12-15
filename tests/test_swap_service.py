@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from bittensor.evm.addresses import h160_to_ss58
 from bittensor.keyfiles import Keypair
 from fastapi.testclient import TestClient
 
@@ -27,6 +28,9 @@ TRADE = {
     "bittensor_lock_tx": "0x" + "23" * 32,
     "bittensor_deliver_tx": "0x" + "24" * 32,
 }
+
+
+MINE = {ALICE.ss58_address: h160_to_ss58(TRADE["filler"])}  # Alice's hotkey, on the filler's coldkey
 
 
 class Clock:
@@ -66,7 +70,7 @@ def test_a_signed_addition_is_kept_and_served_for_validators(service: TestClient
     assert r.status_code == 200 and r.json() == {"accepted": 1, "day": DAY}
     doc = service.get(f"/swap/additions/{DAY}").json()
     assert len(doc["additions"]) == 1 and doc["additions"][0]["trades"] == [TRADE]
-    entries, dropped = parse_additions(doc, DAY, {ALICE.ss58_address}, int(CLOSE * 1000))
+    entries, dropped = parse_additions(doc, DAY, MINE, int(CLOSE * 1000))
     assert [e.trade_id for e in entries] == [TRADE["id"]] and not dropped
     assert entries[0].source == f"miner {ALICE.ss58_address}"
 
@@ -81,6 +85,11 @@ def test_what_the_service_refuses(service: TestClient, clock: Clock) -> None:
     stale = body(clock)
     clock.t += 600
     assert service.post("/swap/additions", json=stale).status_code == 400  # signed too long ago
+    padded = {**TRADE, "note": "x" * 100}
+    assert service.post("/swap/additions", json=body(clock, trades=[padded])).status_code == 400  # unknown fields
+    assert service.post("/swap/additions", json=body(clock, trades=[TRADE] * 21)).status_code == 400  # too many
+    big = body(clock, note="x" * 40_000)
+    assert service.post("/swap/additions", json=big).status_code == 413  # capped before it is read
     clock.t = CLOSE + 1
     assert service.post("/swap/additions", json=body(clock)).status_code == 403  # the day is closed
     clock.t = START - 60
@@ -101,5 +110,13 @@ def test_one_addition_once_and_a_few_a_day(service: TestClient, clock: Clock) ->
 
 def test_validators_drop_what_the_service_could_have_made_up(service: TestClient, clock: Clock) -> None:
     doc = {"day": DAY, "additions": [{**body(clock), "trades": [{**TRADE, "filler": "0x" + "ee" * 20}]}]}
-    entries, dropped = parse_additions(doc, DAY, {ALICE.ss58_address}, int(CLOSE * 1000))
+    entries, dropped = parse_additions(doc, DAY, MINE, int(CLOSE * 1000))
     assert entries == [] and dropped and "not signed" in dropped[0]
+
+
+def test_validators_keep_only_the_signers_own_fills(service: TestClient, clock: Clock) -> None:
+    other = {**TRADE, "id": "0x" + "12" * 32, "filler": "0x" + "ee" * 20}  # someone else's fill
+    doc = {"day": DAY, "additions": [body(clock, trades=[TRADE, other])]}
+    entries, dropped = parse_additions(doc, DAY, MINE, int(CLOSE * 1000))
+    assert [e.trade_id for e in entries] == [TRADE["id"]]
+    assert len(dropped) == 1 and "the signer's own coldkey" in dropped[0]

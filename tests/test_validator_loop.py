@@ -2679,7 +2679,7 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
         return SwapInputs(dep=None, past_deadline=False)
 
     async def score(inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None) -> SwapResult:
-        assert HK_A in {s.hotkey for s in seats}
+        assert HK_A in {s.hotkey for s in await seats(1)}  # the subnet at the day's last block
         return SwapResult({HK_A: 30.0}, {"deployed": True, "trades": []}, [])
 
     monkeypatch.setattr(C, "fetch_swap_inputs", fetch)

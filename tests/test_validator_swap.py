@@ -3,11 +3,13 @@ return them: a trade scores only when every leg is on chain, final, of the confi
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import pytest
 from bittensor.evm.addresses import h160_to_ss58, ss58_to_pubkey
 from eth_abi.abi import encode
@@ -15,7 +17,9 @@ from eth_abi.abi import encode
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
 from kokoah_subnet.validator import swap as S
-from kokoah_subnet.validator.evm import ReadError
+from kokoah_subnet.validator.builder_feed import NotPublished
+from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc
+from kokoah_subnet.validator.swap_day import SwapInputs, fetch_swap_inputs, score_swap_day
 
 ON = replace(DEFAULT, swap_from="2026-12-01")
 DAY = "2026-12-20"
@@ -61,6 +65,10 @@ def pad(addr: str) -> str:
     return "0x" + "0" * 24 + addr[2:]
 
 
+def bhash(chain: str, n: int) -> str:
+    return "0x" + hashlib.sha256(f"{chain}:{n}".encode()).hexdigest()
+
+
 class Fake:
     """Recorded chain answers, and failures to simulate."""
 
@@ -68,7 +76,7 @@ class Fake:
         self.receipts: dict[tuple[str, str], dict[str, Any]] = {}
         self.blocks: dict[str, dict[int, int]] = {"base": {}}
         self.finalized = {"base": 10**9, S.BITTENSOR: 10**9}
-        self.calls: dict[tuple[str, str, str, int | str], str] = {}
+        self.calls: dict[tuple[str, str, str, int | str], str | Exception] = {}
         self.tao: dict[int, tuple[int, int]] = {}
         self.down: set[str] = set()
 
@@ -78,19 +86,28 @@ class Fake:
 
     async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
         self._up(chain)
-        return self.receipts.get((chain, tx))
+        r = self.receipts.get((chain, tx))
+        if r is None:
+            return None
+        return {"blockHash": bhash(chain, int(r["blockNumber"], 16)), "transactionHash": tx, **r}
 
     async def block(self, chain: str, number: int | str) -> dict[str, Any]:
         self._up(chain)
         if number == "finalized":
-            return {"number": hex(self.finalized[chain])}
+            number = self.finalized[chain]
+            ts = bt_ts(number) if chain == S.BITTENSOR else 0
+            return {"number": hex(number), "timestamp": hex(ts), "hash": bhash(chain, number), "transactions": []}
         assert isinstance(number, int)
         ts = bt_ts(number) if chain == S.BITTENSOR else self.blocks[chain][number]
-        return {"number": hex(number), "timestamp": hex(ts)}
+        txs = [tx for (c, tx), r in self.receipts.items() if c == chain and int(r["blockNumber"], 16) == number]
+        return {"number": hex(number), "timestamp": hex(ts), "hash": bhash(chain, number), "transactions": txs}
 
     async def call(self, chain: str, to: str, data: str, block: int | str = "latest") -> str:
         self._up(chain)
-        return self.calls[(chain, to, data, block)]
+        out: Any = self.calls[(chain, to, data, block)]
+        if isinstance(out, Exception):
+            raise out
+        return str(out)
 
     async def tao_usd(self, block: int) -> tuple[int, int] | None:
         self._up(S.BITTENSOR)
@@ -143,6 +160,7 @@ def trade(
     customer: str = CUSTOMER,
     fee_bps: int = 75,
     worse: float = 0.0,  # how much less than the pool the customer got
+    plain: bool = False,  # a Gamma lock delivered as plain TAO or alpha
 ) -> S.Entry:
     k = next(_n)
     hashlock, out_id, bt_id = h(10_000 + k), h(20_000 + k), h(30_000 + k)
@@ -166,8 +184,13 @@ def trade(
     if kind == "pay_in":
         net_rao = int(size * (1 - 75 / 1e4) / TAO_USD * 1e9)
         ref_block = BT0 + (out_ts - T0) // 12
-        if out == 4:
+        if out == 4 or (out == 1 and plain):
             pool_out, bt_amount = net_rao, net_rao
+        elif out in (1, 2):  # Gamma minted with the TAO
+            pool_out, bt_amount = net_rao * 3, net_rao * 3
+            sim = S.calldata("simMintGamma(uint16,uint64)", ["uint16", "uint64"], [netuid, net_rao])
+            minted = "0x" + encode(["uint64", "uint64", "uint64"], [1, 2, pool_out]).hex()
+            fake.calls[(S.BITTENSOR, S.GAMMA_PRECOMPILE, sim, ref_block)] = minted
         else:
             pool_out, bt_amount = net_rao * 50, net_rao * 50
             sim = S.calldata("simSwapTaoForAlpha(uint16,uint64)", ["uint16", "uint64"], [netuid, net_rao])
@@ -189,7 +212,7 @@ def trade(
     fake.receipts[(S.BITTENSOR, txs[2])] = receipt(
         bt_block, [payin_locked(bt_id, locker, out, netuid, hashlock, bt_amount)]
     )
-    fake.receipts[(S.BITTENSOR, txs[3])] = receipt(bt_done, [payin_delivered(bt_id, got)])
+    fake.receipts[(S.BITTENSOR, txs[3])] = receipt(bt_done, [payin_delivered(bt_id, got, plain)])
     return S.Entry(hashlock, filler, "base", txs[0], txs[1], txs[2], txs[3])
 
 
@@ -342,14 +365,15 @@ async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
     }
     cutoff = (T0 + 86_400 + 3 * 3600) * 1000
     signed = lambda message, signature, hotkey: signature == "0xok" and "kokoah-swap-add-1 day=2026-12-20" in message  # noqa: E731
-    entries, dropped = S.parse_additions(doc, DAY, {"hk-filler"}, cutoff, signed)
+    mine = {"hk-filler": h160_to_ss58(FILLER)}
+    entries, dropped = S.parse_additions(doc, DAY, mine, cutoff, signed)
     assert len(entries) == 1 and not dropped and entries[0].source == "miner hk-filler"
     trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, False)
     assert trades[0].reason is None and trades[0].hotkey == "hk-filler"
     # unsigned, unregistered or late additions are dropped
     for bad in ({"signature": "0xno"}, {"hotkey": "hk-stranger"}, {"time_ms": cutoff + 1}, {"day": "2026-12-19"}):
         doc_bad = {"additions": [{**doc["additions"][0], **bad}]}
-        assert S.parse_additions(doc_bad, DAY, {"hk-filler"}, cutoff, signed)[0] == []
+        assert S.parse_additions(doc_bad, DAY, mine, cutoff, signed)[0] == []
 
 
 async def test_wash_trades_score_but_always_lose_money() -> None:
@@ -432,3 +456,188 @@ async def test_the_bittensor_block_at_a_time_whatever_the_block_time(seconds_per
         stamp = T0 + int((n - BT0) * seconds_per_block)
         after = T0 + int((n + 1 - BT0) * seconds_per_block)
         assert stamp <= near_ts - back < after
+
+
+# --- review round 1: one fee one day, failures that are answers, endpoints, the day's inputs -------------------------
+
+NEXT_DAY = "2026-12-21"
+
+
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_a_trade_across_midnight_scores_on_neither_day(kind: str) -> None:
+    # one outside lock and its one fee: paired with a Bittensor lock on another day it could otherwise count on both
+    # days (two Bittensor locks under one hash, or one lock in two roles); both locks must be in the scored day
+    fake = Fake()
+    e = trade(fake, kind=kind, at=86_400 - 6, delay=30)
+    first = await check(fake, e)
+    second = await S.Checker(DEP, fake, ON, NEXT_DAY).check(e, SEATS)
+    reasons = {first.trade.reason, second.trade.reason}
+    assert reasons == {"the outside lock is not in this day", "the Bittensor lock is not in this day"}
+
+
+async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_never_holds_the_day() -> None:
+    fake = Fake()
+    refused, empty = trade(fake, out=3, at=3600), trade(fake, out=3, at=7200)
+    for e, answer in ((refused, Reverted('evm error: Other("gamma off")')), (empty, "0x")):
+        lock_block = int(fake.receipts[("base", e.lock_tx)]["blockNumber"], 16)
+        ref_block = BT0 + (fake.blocks["base"][lock_block] - T0) // 12
+        key = next(k for k in fake.calls if k[1] == S.ALPHA_PRECOMPILE and k[3] == ref_block)
+        fake.calls[key] = answer
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [refused, empty], SEATS, False)
+    assert trades[0].reason is not None and trades[0].reason.startswith("Reverted")
+    assert trades[1].reason is not None and not errors and all(trade_score(t, ON) == 0 for t in trades)
+
+
+async def test_a_receipt_not_in_the_final_block_scores_nothing() -> None:
+    fake = Fake()
+    e = trade(fake)
+    fake.receipts[("base", e.lock_tx)]["blockHash"] = "0x" + "66" * 32  # another block's (a lying endpoint)
+    c = await check(fake, e)
+    assert c.trade.reason is not None and c.trade.reason.startswith("outside lock: not in the final block")
+
+
+async def test_gamma_locks_are_measured_against_minting() -> None:
+    fake = Fake()
+    minted = await check(fake, trade(fake, out=1))
+    plain = await check(fake, trade(fake, out=1, plain=True))
+    short = await check(fake, trade(fake, out=2, worse=0.05))
+    assert minted.trade.reason is None and minted.detail["improvement"] == pytest.approx(0.0)
+    assert plain.trade.reason is None and short.trade.reason is None
+    assert trade_score(short.trade, ON) == 0.0  # 5% less Gamma than minting gives
+
+
+async def test_a_stale_tao_price_on_bittensor_scores_nothing() -> None:
+    fake = Fake()
+    e = trade(fake)
+    lock_block = int(fake.receipts[("base", e.lock_tx)]["blockNumber"], 16)
+    ref_block = BT0 + (fake.blocks["base"][lock_block] - T0) // 12
+    fake.tao[ref_block] = (int(TAO_USD * 1e9), ref_block - DEP.tao_price_max_age_blocks - 1)
+    c = await check(fake, e)
+    assert c.trade.reason == "no fresh TAO/USD on Bittensor at the customer's lock"
+
+
+async def test_an_unreadable_addition_scores_nothing_at_once() -> None:
+    fake = Fake()
+    listed, added = trade(fake), replace(trade(fake), source="miner hk-filler")
+
+    async def receipt(chain: str, tx: str) -> dict[str, Any] | None:
+        if tx == added.claim_tx:
+            raise ReadError("every endpoint timed out")
+        return await Fake.receipt(fake, chain, tx)
+
+    fake.receipt = receipt  # type: ignore[method-assign]
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [listed, added], SEATS, past_deadline=False)
+    assert trades[0].reason is None and trades[1].reason is not None and trades[1].reason.startswith("unreadable")
+    assert len(errors) == 1
+
+
+async def test_the_seats_are_the_subnets_at_the_days_last_block() -> None:
+    fake = Fake()
+    e = trade(fake)
+    asked: list[int] = []
+
+    async def seats_at(block: int) -> list[S.MinerSeat]:
+        asked.append(block)
+        return SEATS
+
+    inputs = SwapInputs(dep=DEP, past_deadline=False, entries=[e])
+    result = await score_swap_day(inputs, DAY, seats_at, ON, reader=fake)
+    assert asked == [BT0 + 86_400 // 12 - 1]  # the last block stamped before midnight
+    assert set(result.scores) == {"hk-filler"} and result.scores["hk-filler"] > 0
+
+
+def _rpc_with(answers: dict[str, Any], chain_id: int | None = None) -> tuple[Rpc, list[str]]:
+    """Two endpoints, each answering by method from `answers[url]` (a dict method -> result, or an HTTP status)."""
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        url, body = str(request.url), json.loads(request.content)
+        asked.append(f"{url} {body['method']}")
+        got = answers[url]
+        if isinstance(got, int):
+            return httpx.Response(got)
+        out = got[body["method"]]
+        if isinstance(out, dict) and "error" in out:
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": out["error"]})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": out})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    rpc = Rpc("base", list(answers), http, min_interval_s=0, attempts=1, backoff_s=0, chain_id=chain_id)
+    return rpc, asked
+
+
+async def test_an_endpoints_nothing_counts_only_when_every_endpoint_says_so() -> None:
+    a, b = "https://a.example/", "https://b.example/"
+    rpc, _ = _rpc_with({a: 429, b: {"eth_getTransactionReceipt": None}})
+    with pytest.raises(ReadError):  # one failed, one said nothing: not a fact yet
+        await rpc.call("eth_getTransactionReceipt", [h(1)], confirm_null=True)
+    rpc, _ = _rpc_with({a: {"eth_getTransactionReceipt": None}, b: {"eth_getTransactionReceipt": None}})
+    assert await rpc.call("eth_getTransactionReceipt", [h(1)], confirm_null=True) is None
+    rpc, _ = _rpc_with({a: {"eth_getTransactionReceipt": None}, b: {"eth_getTransactionReceipt": {"x": 1}}})
+    assert await rpc.call("eth_getTransactionReceipt", [h(1)], confirm_null=True) == {"x": 1}
+
+
+async def test_an_evm_failure_is_an_answer_and_a_wrong_chain_is_not_used() -> None:
+    a, b = "https://a.example/", "https://b.example/"
+    failed = {"error": {"code": -32603, "message": 'evm error: Other("SubnetNotExists")'}}
+    rpc, _ = _rpc_with({a: {"eth_call": failed}, b: {"eth_call": "0x01"}})
+    with pytest.raises(Reverted):
+        await rpc.call("eth_call", [{}, "latest"])
+    rpc, asked = _rpc_with(
+        {a: {"eth_chainId": "0x1", "eth_call": "0xbad"}, b: {"eth_chainId": "0x2105", "eth_call": "0x02"}}, 8453
+    )
+    assert await rpc.call("eth_call", [{}, "latest"]) == "0x02"
+    assert f"{a} eth_call" not in asked  # the endpoint of another chain is never asked
+
+
+async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:
+    import struct
+
+    value = "0x" + (struct.pack("<QQQ", 412_500_000_000, 413_000_000_000, 6_999_990) + b"\0" * 8).hex()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        result = {"chain_getBlockHash": "0x" + "ab" * 32, "state_getStorage": value}[body["method"]]
+        if body["method"] == "state_getStorage":
+            assert body["params"] == [S.TAO_USD_KEY, "0x" + "ab" * 32]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        assert await reader.tao_usd(7_000_000) == (412_500_000_000, 6_999_990)
+        value = "0x0100"
+        assert await reader.tao_usd(7_000_001) is None  # not three numbers: no price
+
+
+async def test_the_days_list_and_additions_are_waited_for_until_the_deadline(tmp_path: Any) -> None:
+    dep_file = tmp_path / "dep.json"
+    raw = json.loads(json.dumps({**{"list_url": DEP.list_url, "additions_url": DEP.additions_url}}))
+    raw["bittensor"] = {"rpc": ["https://bt.example"], "pay_in": PAY_IN}
+    raw["chains"] = {}
+    dep_file.write_text(json.dumps(raw))
+    served: dict[str, int] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        status = served.get(request.url.host, 404)
+        if status != 200:
+            return httpx.Response(status)
+        if request.url.host == "swap.example":
+            return httpx.Response(200, json={"version": 1, "day": DAY, "trades": []})
+        return httpx.Response(200, json={"day": DAY, "additions": []})
+
+    end = T0 + 86_400
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        with pytest.raises(NotPublished):  # not before 3 h after the day
+            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 3600, http)
+        with pytest.raises(NotPublished):  # no list yet, before the deadline
+            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
+        served["swap.example"] = 200
+        with pytest.raises(NotPublished):  # the additions answer 404: waited for too
+            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
+        served["service.example"] = 200
+        got = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
+        assert got is not None and not got.errors and got.additions_doc == {"day": DAY, "additions": []}
+        served.clear()
+        late = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 10 * 3600, http)
+        assert late is not None and late.past_deadline and len(late.errors) == 2  # scored without either
+        assert await fetch_swap_inputs("test", str(dep_file), DAY, DEFAULT, end + 10 * 3600, http) is None

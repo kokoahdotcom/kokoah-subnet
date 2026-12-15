@@ -6,7 +6,7 @@ here. A settled trade scores `size × swap_reward_rate × speed`, where the size
 the outside chain and the speed factor is up to `1 + swap_speed_bonus` for a filler that locks at once. A trade that
 did not pay the fee, a fill more than `swap_max_spread_bps` worse than the pool after the fee, and a coin validators
 do not price score nothing. The day's scores earn `swap_emission_per_scored_usd` each, in alpha at the day's price:
-at most `swap_most_per_usd` of a trade's size, always less than its fee, so trading with oneself always loses money.
+at most `swap_most_per_usd` of a trade's size at that price, less than its fee, so trading with oneself loses money.
 """
 
 from __future__ import annotations

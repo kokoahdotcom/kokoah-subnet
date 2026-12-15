@@ -4,12 +4,14 @@ Validators do not scan whole chains. Kokoah Swap publishes each UTC day's settle
 id, the filler's address and the transactions of both legs), and a miner can add trades the list misses through the
 subnet's service, signed by its hotkey. Every entry, wherever it came from, is checked here against the chains:
 
-- the receipts of the four transactions succeeded, are final, and carry the events of the configured contracts:
+- the receipts of the four transactions succeeded, are in final blocks (checked against the block itself), and carry
+  the events of the configured contracts:
   `Locked` and `Claimed` of `HashEscrow` on the outside chain, `Locked` and `Delivered` of `HashPayIn` on Bittensor;
 - both locks are under the trade's hash, the claim and the delivery are of those very locks;
 - the filler is the one paid (pay-in: the payee of the customer's lock, and the locker on Bittensor; cash-out: the
   payer of its own lock, whose coldkey receives the customer's TAO or alpha), and the customer locked first;
-- the Bittensor lock is in the day, and both legs completed within `swap_settle_hours` after it;
+- both locks are in the day (a lock, and the one fee it paid, can count on one day only), and both legs completed
+  within `swap_settle_hours` after it;
 - the full fee was paid, the coin is one validators price, and the fill is within `swap_max_spread_bps` of the pool.
 
 An entry that fails any check scores nothing, and each trade (its hash, and each of its two locks) counts once, so
@@ -56,8 +58,11 @@ GAMMA_PRECOMPILE = "0x0000000000000000000000000000000000000814"
 TAO_USD_KEY = "0x658faa385070e074c85bf6b568cf0555bea0656f32d46efc56c6d58db0c9a610"
 LIST_VERSION = 1
 MAX_LIST_TRADES = 100_000
-MAX_ADDITION_TRADES = 200  # per signed addition
-MAX_ADDITIONS = 10  # per hotkey and day: the earliest signed count
+MAX_ADDITION_TRADES = 20  # per signed addition
+MAX_ADDITIONS = 5  # per hotkey and day: the earliest signed count
+ENTRY_KEYS = ("id", "filler", "chain", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx")
+CHAIN_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+MAX_FEED_PHASES = 4  # a feed's current phase and up to three before it
 HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 ADDRESS_RE = re.compile(r"^0x[0-9a-f]{40}$")
 
@@ -104,6 +109,7 @@ class OutsideChain:
     tokens: Mapping[str, Token]  # token address (lowercase; NATIVE for the chain's coin) -> the scored coin
     feeds: Mapping[str, str] = field(default_factory=dict)  # coin symbol -> Chainlink-style USD feed
     price_max_age_s: int = 3600  # a feed round older than this at the lock: no price, the trade is not scored
+    feed_max_age_s: Mapping[str, int] = field(default_factory=dict)  # coin symbol -> its own feed's limit
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,7 @@ class SwapDeployment:
     pay_in_block: int
     chains: Mapping[str, OutsideChain]
     tao_price_max_age_blocks: int = 300  # the chain's TAO/USD fed longer ago than this: no price
+    bittensor_chain_id: int | None = None  # checked against each Bittensor endpoint when given
 
 
 def _addr(value: Any, what: str) -> str:
@@ -134,6 +141,17 @@ def _urls(value: Any, what: str) -> tuple[str, ...]:
 def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
     chains: dict[str, OutsideChain] = {}
     for name, c in raw["chains"].items():
+        if not CHAIN_RE.match(name):
+            raise ValueError(f"{name!r}: a chain name is lowercase letters, digits, - and _")
+        feeds: dict[str, str] = {}
+        feed_age: dict[str, int] = {}
+        for sym, f in c.get("feeds", {}).items():
+            if isinstance(f, Mapping):  # {"address": ..., "max_age_s": ...}: a feed with its own heartbeat
+                feeds[str(sym)] = _addr(f["address"], f"{name} feed")
+                if "max_age_s" in f:
+                    feed_age[str(sym)] = int(f["max_age_s"])
+            else:
+                feeds[str(sym)] = _addr(f, f"{name} feed")
         tokens = {
             _addr(a, f"{name} token"): Token(str(t["symbol"]), int(t["decimals"])) for a, t in c["tokens"].items()
         }
@@ -144,8 +162,9 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
             escrow=_addr(c["escrow"], f"{name} escrow"),
             deployed_block=int(c.get("deployed_block", 0)),
             tokens=tokens,
-            feeds={str(k): _addr(v, f"{name} feed") for k, v in c.get("feeds", {}).items()},
+            feeds=feeds,
             price_max_age_s=int(c.get("price_max_age_s", 3600)),
+            feed_max_age_s=feed_age,
         )
     bt = raw["bittensor"]
     return SwapDeployment(
@@ -156,6 +175,7 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
         pay_in_block=int(bt.get("deployed_block", 0)),
         chains=chains,
         tao_price_max_age_blocks=int(bt.get("price_max_age_blocks", 300)),
+        bittensor_chain_id=int(bt["chain_id"]) if bt.get("chain_id") is not None else None,
     )
 
 
@@ -208,6 +228,8 @@ def parse_entry(raw: Any, source: str) -> Entry:
             raise ValueError(f"{k} is not a 32-byte hex value")
     if not ADDRESS_RE.match(fields["filler"]):
         raise ValueError("filler is not an address")
+    if not CHAIN_RE.match(str(raw.get("chain", ""))):
+        raise ValueError("chain is not a chain name")
     return Entry(
         trade_id=fields["id"],
         filler=fields["filler"],
@@ -254,15 +276,17 @@ def default_verifier(message: str, signature: str, hotkey: str) -> bool:
 def parse_additions(
     doc: Any,
     day: str,
-    registered: Iterable[str],
+    registered: Mapping[str, str],
     cutoff_ms: int,
     verify: Any = default_verifier,
 ) -> tuple[list[Entry], list[str]]:
     """The miners' additions to `day` the subnet's service published, keeping only those the hotkey itself signed,
-    while registered, by the cutoff; the earliest `MAX_ADDITIONS` per hotkey. The service cannot make one up."""
+    while registered (`registered`: hotkey -> its coldkey at the day's end), by the cutoff; the earliest
+    `MAX_ADDITIONS` per hotkey, and of each only the signer's own fills (the filler's mapped account is the hotkey's
+    coldkey). The service cannot make one up."""
     if not isinstance(doc, dict) or not isinstance(doc.get("additions"), list):
         raise ValueError("not a list of additions")
-    known = set(registered)
+    known = dict(registered)
     signed: list[tuple[int, str, list[Any]]] = []
     dropped: list[str] = []
     for i, a in enumerate(doc["additions"]):
@@ -289,7 +313,10 @@ def parse_additions(
             continue
         for j, raw in enumerate(trades):
             try:
-                entries.append(parse_entry(raw, f"miner {hotkey}"))
+                entry = parse_entry(raw, f"miner {hotkey}")
+                if h160_to_ss58(entry.filler) != known[hotkey]:
+                    raise ValueError("not a fill of the signer's own coldkey")
+                entries.append(entry)
             except ValueError as exc:
                 dropped.append(f"addition by {hotkey}, trade {j}: {exc}")
     return entries, dropped
@@ -311,8 +338,10 @@ class ChainReader:
     """Reads over each chain's endpoints (`evm.Rpc`), each answer kept for the run."""
 
     def __init__(self, dep: SwapDeployment, http: httpx.AsyncClient | None = None, min_interval_s: float = 0.25):
-        self.rpcs = {name: Rpc(name, c.rpc, http, min_interval_s) for name, c in dep.chains.items()}
-        self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s)
+        self.rpcs = {
+            name: Rpc(name, c.rpc, http, min_interval_s, chain_id=c.chain_id) for name, c in dep.chains.items()
+        }
+        self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s, chain_id=dep.bittensor_chain_id)
         self._cache: dict[tuple[Any, ...], Any] = {}
 
     async def aclose(self) -> None:
@@ -330,6 +359,13 @@ class ChainReader:
             r = await self._rpc(chain).call("eth_getTransactionReceipt", [tx], confirm_null=True)
             if r is None:
                 return None  # not kept: it may still come
+            logs = r.get("logs") if isinstance(r, dict) else None
+            if (
+                not isinstance(logs, list)
+                or not all(k in r for k in ("status", "blockNumber", "blockHash"))
+                or not all(isinstance(lg, dict) and isinstance(lg.get("topics"), list) and "data" in lg for lg in logs)
+            ):
+                raise ReadError(f"{chain}: a malformed receipt for {tx}")
             self._cache[key] = r
         return self._cache[key]  # type: ignore[no-any-return]
 
@@ -339,7 +375,7 @@ class ChainReader:
         if isinstance(number, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
         b = await self._rpc(chain).call("eth_getBlockByNumber", [tag, False])
-        if not isinstance(b, dict):
+        if not isinstance(b, dict) or not all(k in b for k in ("number", "timestamp", "hash", "transactions")):
             raise ReadError(f"{chain}: no block {number}")
         if isinstance(number, int):
             self._cache[key] = b
@@ -366,10 +402,14 @@ class ChainReader:
             if not block_hash:
                 raise ReadError(f"bittensor: no hash for block {block}")
             raw = await rpc.call("state_getStorage", [TAO_USD_KEY, block_hash])
-            if not raw:
-                self._cache[key] = None
+            try:
+                value = bytes.fromhex(str(raw)[2:]) if raw else b""
+            except ValueError as exc:
+                raise ReadError(f"bittensor: a malformed TAO/USD value at block {block}") from exc
+            if len(value) < 24:
+                self._cache[key] = None  # never fed (or another layout): no price
             else:
-                accepted, _feed, fed_at = struct.unpack("<QQQ", bytes.fromhex(str(raw)[2:])[:24])
+                accepted, _feed, fed_at = struct.unpack("<QQQ", value[:24])
                 self._cache[key] = (accepted, fed_at) if accepted else None
         return self._cache[key]  # type: ignore[no-any-return]
 
@@ -416,7 +456,11 @@ async def _final_leg(reader: Reader, chain: str, tx: str, what: str, finalized: 
         finalized[chain] = _int((await reader.block(chain, "finalized"))["number"])
     if block > finalized[chain]:
         raise ReadError(f"{what}: block {block} on {chain} is not final yet")
-    return r, Leg(chain, block, _int((await reader.block(chain, block))["timestamp"]))
+    b = await reader.block(chain, block)
+    in_block = {str(t).lower() for t in b.get("transactions", []) if isinstance(t, str)}
+    if str(b.get("hash", "")).lower() != str(r.get("blockHash", "")).lower() or tx.lower() not in in_block:
+        raise Unscored(f"{what}: not in the final block {block} on {chain}")
+    return r, Leg(chain, block, _int(b["timestamp"]))
 
 
 async def bittensor_block_at(reader: Reader, ts: int, near: int, near_ts: int) -> int:
@@ -484,13 +528,36 @@ class FeedPrices:
             self._latest[key] = (round_id, dec)
         return self._latest[key]
 
+    async def _last_round(self, chain: str, feed: str, phase: int) -> int:
+        """The last round of an earlier phase (its rounds run from 1 without gaps); 0: none."""
+        hi = 1
+        while await self._round(chain, feed, (phase << 64) | hi) is not None:
+            hi *= 2
+            if hi > 1 << 40:
+                raise Unscored("a price feed phase without an end")
+        lo = hi // 2  # exists (0: not even round 1)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if await self._round(chain, feed, (phase << 64) | mid) is not None:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
     async def usd_at(self, chain: str, feed: str, ts: int, max_age_s: int) -> float | None:
         latest, dec = await self._head(chain, feed)
         phase, top = latest >> 64, latest & ((1 << 64) - 1)
+        for _ in range(MAX_FEED_PHASES):  # the phase in force at `ts`: the current one, or one before it
+            first = await self._round(chain, feed, (phase << 64) | 1) if top >= 1 else None
+            if first is not None and first[1] <= ts:
+                break
+            phase -= 1
+            if phase < 1:
+                return None
+            top = await self._last_round(chain, feed, phase)
+        else:
+            return None  # older than the phases looked at: unknown
         lo, hi = 1, top
-        first = await self._round(chain, feed, (phase << 64) | lo)
-        if first is None or first[1] > ts:
-            return None  # before the phase began: unknown
         while lo < hi:  # the last round updated at or before `ts`
             mid = (lo + hi + 1) // 2
             r = await self._round(chain, feed, (phase << 64) | mid)
@@ -547,7 +614,9 @@ class Checker:
         feed = chain.feeds.get(token.symbol)
         if feed is None:
             return 1.0 if token.symbol in STABLE else None
-        return await self.feeds.usd_at(chain.name, feed, ts, chain.price_max_age_s)
+        return await self.feeds.usd_at(
+            chain.name, feed, ts, chain.feed_max_age_s.get(token.symbol, chain.price_max_age_s)
+        )
 
     async def tao_usd(self, block: int) -> float | None:
         got = await self.reader.tao_usd(block)
@@ -563,9 +632,12 @@ class Checker:
         detail: dict[str, Any] = {"source": e.source, **e.as_dict()}
         try:
             return await self._check(e, seats, detail)
-        except Unscored as exc:
-            detail["reason"] = str(exc)
-            return Checked(e, _zero(e, str(exc)), detail)
+        except ReadError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the chains' answers fail a check (or cannot be decoded): no score
+            reason = str(exc) if isinstance(exc, Unscored) else f"{type(exc).__name__}: {exc}"[:300]
+            detail["reason"] = reason
+            return Checked(e, _zero(e, reason), detail)
 
     async def _check(self, e: Entry, seats: Sequence[MinerSeat], detail: dict[str, Any]) -> Checked:
         p = self.params
@@ -617,6 +689,10 @@ class Checker:
         # the day and the settlement window
         if not self.start_s <= bt.ts < self.end_s:
             raise Unscored("the Bittensor lock is not in this day")
+        # the outside lock too: a lock, and the one fee it paid, then count on one day only (a trade whose locks are
+        # on both sides of midnight does not score)
+        if not self.start_s <= lock.ts < self.end_s:
+            raise Unscored("the outside lock is not in this day")
         if max(claim.ts, dl.ts) > self.settle_s:
             raise Unscored(f"a leg completed more than {p.swap_settle_hours:g} h after the day")
         # who filled, from the chains alone: in a pay-in the customer's outside lock pays the filler, who locks on
@@ -625,6 +701,9 @@ class Checker:
         pay_in = payee == locker
         cash_out = kind in ("alpha", "tao") and (await self.bt_lock_keys(bt_id))[0] == h160_to_ss58(payer)
         if pay_in and cash_out:
+            # the same second counts as a pay-in: a fast filler's Bittensor lock can land in the block stamped with
+            # the customer's second, but a cash-out filler only sees the customer's lock after its block is out. The
+            # entry never picks the role, so a listed customer cannot claim the fill
             pay_in, cash_out = lock.ts <= bt.ts, lock.ts > bt.ts
         if not pay_in and not cash_out:
             raise Unscored("the two locks do not pay each other")
@@ -734,16 +813,25 @@ async def check_day(
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
     """Every entry checked, in order (the list's first, then the miners' additions): the first entry of a trade that
     passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as already
-    counted. A read that fails waits for a retry until the deadline, after it the entry scores nothing."""
+    counted, and an exact repeat of an entry is not read again. A list entry whose read fails waits for a retry until
+    the deadline, after it the entry scores nothing; a miner's addition that cannot be read scores nothing at once
+    (its reads never hold the day)."""
     trades: list[SwapTrade] = []
     details: list[dict[str, Any]] = []
     errors: list[str] = []
     seen: set[str] = set()
+    outcome: dict[tuple[tuple[str, str], ...], str | None] = {}  # an entry's fields -> its first copy's reason
     for e in entries:
+        key = tuple(sorted(e.as_dict().items()))
+        if key in outcome:  # the same chain answers as its first copy: counted already, or failed alike
+            reason = outcome[key] or "already counted"
+            trades.append(_zero(e, reason))
+            details.append({"source": e.source, **e.as_dict(), "reason": reason})
+            continue
         try:
             c = await checker.check(e, seats)
         except ReadError as exc:
-            if not past_deadline:
+            if not past_deadline and e.source == "list":
                 raise
             errors.append(f"{e.trade_id}: unreadable: {exc}")
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
@@ -753,6 +841,7 @@ async def check_day(
             c.detail["reason"] = "already counted"
         elif c.trade.reason is None:
             seen.update(c.ids)
+        outcome[key] = c.trade.reason
         trades.append(c.trade)
         details.append(c.detail)
     return trades, details, errors

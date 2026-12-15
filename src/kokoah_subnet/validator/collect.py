@@ -157,21 +157,27 @@ async def block_day(client: Any, store: Store, block: int) -> str:
     return found
 
 
+DAY_CANDLES = ":1h-mean"  # the mark's source when it is the day's own candles
+
+
 async def tao_usd_mark(
     hl: HyperliquidInfo, coin: str, fallback: float, start_ms: int | None = None, end_ms: int | None = None
-) -> tuple[float, str]:
+) -> tuple[float, str, float]:
     """The day's mean TAO/USD from hourly candles of the exchange's TAO perpetual (one instant could be moved; a
-    day's mean cannot be moved cheaply); the current mark, then the configured value, as fallbacks."""
+    day's mean cannot be moved cheaply); the current mark, then the configured value, as fallbacks. Also the day's
+    highest hourly close (the swap pool's safe side, section 17); the mark itself when there are no candles."""
     if start_ms is not None and end_ms is not None:
         try:
-            return mean_close(await hl.candles(coin, "1h", start_ms, end_ms)), f"hyperliquid:{coin}:1h-mean"
+            candles = await hl.candles(coin, "1h", start_ms, end_ms)
+            high = max(float(c["c"]) for c in candles if "c" in c) if candles else 0.0
+            return mean_close(candles), f"hyperliquid:{coin}{DAY_CANDLES}", high
         except Exception as exc:  # noqa: BLE001 - fall through to the spot mark
             log.warning("no TAO candles for the day: %s", exc)
     marks = await hl.mark_prices()
     if coin in marks and marks[coin] > 0:
-        return marks[coin], f"hyperliquid:{coin}:mark"
+        return marks[coin], f"hyperliquid:{coin}:mark", marks[coin]
     if fallback > 0:
-        return fallback, "fallback"
+        return fallback, "fallback", fallback
     raise RuntimeError(f"no TAO/USD mark: {coin} is not listed and no fallback is configured")
 
 
@@ -537,16 +543,28 @@ async def collect_and_score(
     price_tao = (
         sum(p for _, p in samples) / len(samples) if samples else await mean_price_tao(client, cfg.netuid, blocks)
     )
-    tao_usd, mark_source = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
+    tao_usd, mark_source, tao_usd_high = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
     store.put_tao_mark(day, mark_source, tao_usd)
     price_usd = price_tao * tao_usd
-    # the swap pool's earnings are converted at the day's highest sampled price: a price that moved during the day
-    # never makes a trade earn more than its cap (section 17)
-    swap_price_usd = max(p for _, p in samples) * tao_usd if samples else price_usd
+    # the swap pool's earnings are converted at the day's highest sampled alpha price and highest hourly TAO close:
+    # a price that moved during the day never makes a trade earn more than its cap (section 17). Only the day's own
+    # samples and candles count, so every validator converts alike: without them the day waits until the swap
+    # deadline, and after it the swap pool pays nothing that day
+    swap_price_usd = 0.0
     swap_result = None
     if swap_in is not None:
-        seats = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in snap.neurons]
-        swap_result = await score_swap_day(swap_in, day, seats, params, swap_reader, swap_http)
+        if samples and mark_source.endswith(DAY_CANDLES) and tao_usd_high > 0:
+            swap_price_usd = max(p for _, p in samples) * tao_usd_high
+        elif not swap_in.past_deadline:
+            raise NotPublished(f"{day}'s swap pool waits for the day's own price samples and TAO candles")
+
+        async def seats_at(block: int) -> list[MinerSeat]:
+            at = await snapshot(client, cfg.netuid, block)
+            return [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
+
+        swap_result = await score_swap_day(swap_in, day, seats_at, params, swap_reader, swap_http)
+        if swap_price_usd <= 0:
+            swap_result.errors.append("no price samples or TAO candles of the day: the swap pool pays nothing")
         for message in swap_result.errors:
             store.put_error(day, None, None, "swap", message[:500])
 
