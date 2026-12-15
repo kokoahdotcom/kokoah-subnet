@@ -1,0 +1,417 @@
+"""The swap track's checks (specification section 17), on receipts, blocks and reads built here the way the nodes
+return them: a trade scores only when every leg is on chain, final, of the configured contracts and matches."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from bittensor.evm.addresses import h160_to_ss58, ss58_to_pubkey
+from eth_abi.abi import encode
+
+from kokoah_subnet.mechanism import DEFAULT
+from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
+from kokoah_subnet.validator import swap as S
+from kokoah_subnet.validator.evm import ReadError
+
+ON = replace(DEFAULT, swap_from="2026-12-01")
+DAY = "2026-12-20"
+T0 = int(datetime(2026, 12, 20, tzinfo=UTC).timestamp())
+BT0 = 7_000_000  # the Bittensor block stamped T0 (12 s a block)
+ESCROW = "0x" + "e1" * 20
+PAY_IN = "0x" + "a1" * 20
+USDC = "0x" + "0c" * 20
+JUNK = "0x" + "99" * 20
+ETH_FEED = "0x" + "fe" * 20
+FILLER = "0x" + "f1" * 20
+CUSTOMER = "0x" + "c1" * 20
+TAO_USD = 400.0
+
+DEP = S.parse_deployment(
+    {
+        "list_url": "https://swap.example/days/{day}.json",
+        "additions_url": "https://service.example/swap/additions/{day}",
+        "bittensor": {"rpc": ["https://bt.example"], "pay_in": PAY_IN, "deployed_block": 1},
+        "chains": {
+            "base": {
+                "chain_id": 8453,
+                "rpc": ["https://base.example", "https://base2.example"],
+                "escrow": ESCROW,
+                "deployed_block": 1,
+                "tokens": {USDC: {"symbol": "USDC", "decimals": 6}, S.NATIVE: {"symbol": "ETH", "decimals": 18}},
+                "feeds": {"ETH": ETH_FEED},
+            }
+        },
+    }
+)
+
+
+def bt_ts(n: int) -> int:
+    return T0 + (n - BT0) * 12
+
+
+def h(i: int) -> str:
+    return "0x" + f"{i:064x}"
+
+
+def pad(addr: str) -> str:
+    return "0x" + "0" * 24 + addr[2:]
+
+
+class Fake:
+    """Recorded chain answers, and failures to simulate."""
+
+    def __init__(self) -> None:
+        self.receipts: dict[tuple[str, str], dict[str, Any]] = {}
+        self.blocks: dict[str, dict[int, int]] = {"base": {}}
+        self.finalized = {"base": 10**9, S.BITTENSOR: 10**9}
+        self.calls: dict[tuple[str, str, str, int | str], str] = {}
+        self.tao: dict[int, tuple[int, int]] = {}
+        self.down: set[str] = set()
+
+    def _up(self, chain: str) -> None:
+        if chain in self.down:
+            raise ReadError(f"{chain} unreachable")
+
+    async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
+        self._up(chain)
+        return self.receipts.get((chain, tx))
+
+    async def block(self, chain: str, number: int | str) -> dict[str, Any]:
+        self._up(chain)
+        if number == "finalized":
+            return {"number": hex(self.finalized[chain])}
+        assert isinstance(number, int)
+        ts = bt_ts(number) if chain == S.BITTENSOR else self.blocks[chain][number]
+        return {"number": hex(number), "timestamp": hex(ts)}
+
+    async def call(self, chain: str, to: str, data: str, block: int | str = "latest") -> str:
+        self._up(chain)
+        return self.calls[(chain, to, data, block)]
+
+    async def tao_usd(self, block: int) -> tuple[int, int] | None:
+        self._up(S.BITTENSOR)
+        return self.tao.get(block, (int(TAO_USD * 1e9), block - 10))
+
+
+def receipt(block: int, logs: list[dict[str, Any]], status: int = 1) -> dict[str, Any]:
+    return {"status": hex(status), "blockNumber": hex(block), "logs": logs}
+
+
+def escrow_locked(lock_id: str, payer: str, payee: str, token: str, amount: int, hashlock: str) -> dict[str, Any]:
+    data = encode(["address", "uint128", "uint64", "bytes32"], [token, amount, T0 + 9999, bytes.fromhex(hashlock[2:])])
+    return {"address": ESCROW, "topics": [S.ESCROW_LOCKED, lock_id, pad(payer), pad(payee)], "data": "0x" + data.hex()}
+
+
+def escrow_claimed(lock_id: str, payee: str, amount: int, fee: int) -> dict[str, Any]:
+    data = encode(["uint128", "uint128", "bytes32", "bytes32"], [amount - fee, fee, b"\1" * 32, b"\2" * 32])
+    return {"address": ESCROW, "topics": [S.ESCROW_CLAIMED, lock_id, pad(payee)], "data": "0x" + data.hex()}
+
+
+def payin_locked(lock_id: str, locker: str, kind: int, netuid: int, hashlock: str, amount: int) -> dict[str, Any]:
+    data = encode(
+        ["uint8", "uint16", "bytes32", "uint64", "uint64"],
+        [kind, netuid, bytes.fromhex(hashlock[2:]), amount, T0 + 9999],
+    )
+    return {"address": PAY_IN, "topics": [S.PAYIN_LOCKED, lock_id, pad(locker)], "data": "0x" + data.hex()}
+
+
+def payin_delivered(lock_id: str, amount: int, plain: bool = False) -> dict[str, Any]:
+    data = encode(["uint64", "bool"], [amount, plain])
+    return {"address": PAY_IN, "topics": [S.PAYIN_DELIVERED, lock_id], "data": "0x" + data.hex()}
+
+
+SEATS = [S.MinerSeat(uid=7, hotkey="hk-filler", coldkey=h160_to_ss58(FILLER), registered_block=BT0 - 100_000)]
+_n = iter(range(1, 10**6))
+
+
+def trade(
+    fake: Fake,
+    kind: str = "pay_in",
+    out: int = 4,  # HashPayIn kind: 4 TAO, 3 alpha
+    amount: int = 1_000 * 10**6,  # USDC base units
+    token: str = USDC,
+    decimals: int = 6,
+    coin_usd: float = 1.0,
+    at: int = 3600,  # the customer's lock, seconds into the day
+    delay: int = 10,  # the filler's time to lock
+    settle: int = 60,  # completion after the later lock
+    filler: str = FILLER,
+    customer: str = CUSTOMER,
+    fee_bps: int = 75,
+    worse: float = 0.0,  # how much less than the pool the customer got
+) -> S.Entry:
+    k = next(_n)
+    hashlock, out_id, bt_id = h(10_000 + k), h(20_000 + k), h(30_000 + k)
+    txs = [h(40_000 + 10 * k + i) for i in range(4)]
+    fee = amount * fee_bps // 10_000
+    size = amount / 10**decimals * coin_usd
+    if kind == "pay_in":
+        out_ts, bt_lock_ts = T0 + at, T0 + at + delay
+        payer, payee, locker = customer, filler, filler
+    else:
+        bt_lock_ts, out_ts = T0 + at, T0 + at + delay
+        payer, payee, locker = filler, customer, customer
+    out_block = 50_000 + k
+    fake.blocks["base"][out_block] = out_ts
+    fake.blocks["base"][out_block + 1] = max(out_ts, bt_lock_ts) + settle
+    bt_block = BT0 + (bt_lock_ts - T0) // 12
+    bt_done = bt_block + (settle + 23) // 12 + 1
+    fake.receipts[("base", txs[0])] = receipt(out_block, [escrow_locked(out_id, payer, payee, token, amount, hashlock)])
+    fake.receipts[("base", txs[1])] = receipt(out_block + 1, [escrow_claimed(out_id, payee, amount, fee)])
+    netuid = 39
+    if kind == "pay_in":
+        net_rao = int(size * (1 - 75 / 1e4) / TAO_USD * 1e9)
+        ref_block = BT0 + (out_ts - T0) // 12
+        if out == 4:
+            pool_out, bt_amount = net_rao, net_rao
+        else:
+            pool_out, bt_amount = net_rao * 50, net_rao * 50
+            sim = S.calldata("simSwapTaoForAlpha(uint16,uint64)", ["uint16", "uint64"], [netuid, net_rao])
+            fake.calls[(S.BITTENSOR, S.ALPHA_PRECOMPILE, sim, ref_block)] = "0x" + encode(["uint256"], [pool_out]).hex()
+        got = int(pool_out * (1 - worse))
+    else:  # the customer sells alpha for the coin: the pool would give `tao` for it
+        bt_amount = 1_000_000_000_000
+        tao = int(size / TAO_USD * 1e9)
+        sim = S.calldata("simSwapAlphaForTao(uint16,uint64)", ["uint16", "uint64"], [netuid, bt_amount])
+        fake.calls[(S.BITTENSOR, S.ALPHA_PRECOMPILE, sim, bt_block)] = "0x" + encode(["uint256"], [tao]).hex()
+        got = bt_amount
+    # the Bittensor lock's keys: its recipient is the customer (pay-in) or the filler (cash-out)
+    recipient = bytes.fromhex(ss58_to_pubkey(h160_to_ss58(customer if kind == "pay_in" else filler))[2:])
+    fields = [out, 3, netuid, locker, T0 + 9999, bt_amount, 0, 0, 0, bytes.fromhex(hashlock[2:]), recipient, b"\0" * 32]
+    lock_call = S.calldata("locks(bytes32)", ["bytes32"], [bytes.fromhex(bt_id[2:])])
+    fake.calls[(S.BITTENSOR, PAY_IN, lock_call, "latest")] = (
+        "0x" + encode(list(S.LOCK_STRUCT), [*fields, b"\3" * 32, 1]).hex()
+    )
+    fake.receipts[(S.BITTENSOR, txs[2])] = receipt(
+        bt_block, [payin_locked(bt_id, locker, out, netuid, hashlock, bt_amount)]
+    )
+    fake.receipts[(S.BITTENSOR, txs[3])] = receipt(bt_done, [payin_delivered(bt_id, got)])
+    return S.Entry(hashlock, filler, "base", txs[0], txs[1], txs[2], txs[3])
+
+
+async def check(fake: Fake, e: S.Entry, seats: list[S.MinerSeat] = SEATS) -> S.Checked:
+    return await S.Checker(DEP, fake, ON, DAY).check(e, seats)
+
+
+async def test_a_settled_pay_in_scores_with_its_speed() -> None:
+    fake = Fake()
+    c = await check(fake, trade(fake, delay=60))
+    assert c.trade.reason is None and c.detail["reason"] is None
+    assert c.trade.kind == "pay_in" and c.trade.hotkey == "hk-filler" and c.detail["uid"] == 7
+    assert c.trade.size_usd == pytest.approx(1000.0) and c.trade.improvement == pytest.approx(0.0, abs=1e-6)
+    assert trade_score(c.trade, ON) == pytest.approx(1000 * 0.00225 * 1.25)
+
+
+async def test_alpha_pay_ins_and_cash_outs_score() -> None:
+    fake = Fake()
+    alpha = await check(fake, trade(fake, out=3))
+    assert alpha.trade.reason is None and trade_score(alpha.trade, ON) > 0
+    sale = await check(fake, trade(fake, kind="cash_out", out=3))
+    assert sale.trade.reason is None and sale.trade.kind == "cash_out" and trade_score(sale.trade, ON) > 0
+
+
+async def test_a_fill_more_than_2_percent_worse_scores_nothing() -> None:
+    fake = Fake()
+    near = await check(fake, trade(fake, out=3, worse=0.019))
+    far = await check(fake, trade(fake, out=3, worse=0.025))
+    assert trade_score(near.trade, ON) > 0
+    assert far.trade.reason is None and far.trade.improvement < -0.02 and trade_score(far.trade, ON) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("spoil", "reason"),
+    [
+        ("missing_claim", "no such transaction"),
+        ("claim_of_other_lock", "the claim is not of the outside lock"),
+        ("bt_other_hash", "not one HashPayIn lock under the trade's hash"),
+        ("other_contract", "not one HashEscrow lock"),
+        ("failed_tx", "the transaction failed"),
+        ("wrong_filler", "not the one paid"),
+        ("other_chain", "is not a swap chain"),
+    ],
+)
+async def test_a_fake_or_mismatched_transaction_scores_nothing(spoil: str, reason: str) -> None:
+    fake = Fake()
+    e = trade(fake)
+    other = trade(fake)
+    if spoil == "missing_claim":
+        e = replace(e, claim_tx=h(99_999_999))
+    elif spoil == "claim_of_other_lock":
+        e = replace(e, claim_tx=other.claim_tx)
+    elif spoil == "bt_other_hash":
+        e = replace(e, bittensor_lock_tx=other.bittensor_lock_tx)
+    elif spoil == "other_contract":
+        r = fake.receipts[("base", e.lock_tx)]
+        r["logs"][0]["address"] = JUNK
+    elif spoil == "failed_tx":
+        fake.receipts[("base", e.lock_tx)]["status"] = "0x0"
+    elif spoil == "wrong_filler":
+        e = replace(e, filler=CUSTOMER)
+    elif spoil == "other_chain":
+        e = replace(e, chain="solana")
+    c = await check(fake, e)
+    assert c.trade.reason is not None and reason in c.trade.reason and trade_score(c.trade, ON) == 0.0
+
+
+async def test_a_refunded_lock_scores_nothing() -> None:
+    fake = Fake()
+    e = trade(fake)
+    refunded = {
+        "address": ESCROW,
+        "topics": [S._topic("Refunded(bytes32,address,uint128)"), h(1), pad(CUSTOMER)],
+        "data": "0x",
+    }
+    fake.receipts[("base", e.claim_tx)]["logs"] = [refunded]
+    c = await check(fake, e)
+    assert c.trade.reason is not None and "refunded or open" in c.trade.reason
+
+
+async def test_a_coin_that_is_not_scored_and_a_fee_not_paid() -> None:
+    fake = Fake()
+    junk = await check(fake, trade(fake, token=JUNK))
+    assert junk.trade.reason == "a coin that is not scored"
+    cheap = await check(fake, trade(fake, fee_bps=50))
+    assert cheap.trade.reason == "the full fee was not paid"
+
+
+async def test_the_day_and_the_settlement_window() -> None:
+    fake = Fake()
+    other_day = await check(fake, trade(fake, at=86_400 + 60))
+    assert other_day.trade.reason == "the Bittensor lock is not in this day"
+    late = await check(fake, trade(fake, at=86_000, settle=3 * 3600))
+    assert late.trade.reason is not None and "after the day" in late.trade.reason
+    just = await check(fake, trade(fake, at=86_000, settle=3600))
+    assert just.trade.reason is None
+
+
+async def test_the_customer_must_lock_first() -> None:
+    # whoever locked first is the customer: a "filler" whose lock came first is the customer of a cash-out, not the
+    # filler it says it is
+    fake = Fake()
+    c = await check(fake, trade(fake, delay=-30))
+    assert c.trade.reason == "the filler is not the one paid in this trade" and trade_score(c.trade, ON) == 0.0
+    tie = await check(fake, trade(fake, delay=0))  # the same second on both chains: a pay-in
+    assert tie.trade.reason is None and tie.trade.kind == "pay_in"
+
+
+async def test_a_deregistered_or_reused_seat_is_never_paid() -> None:
+    fake = Fake()
+    e = trade(fake)
+    gone = await check(fake, e, [])  # the filler's coldkey has no seat any more
+    assert gone.trade.hotkey is None and gone.detail["reason"] == "the filler is not a miner"
+    reused = [S.MinerSeat(7, "hk-new-owner", h160_to_ss58(CUSTOMER), BT0 - 50_000)]  # uid 7 has a new owner
+    assert (await check(fake, e, reused)).trade.hotkey is None
+    later = [S.MinerSeat(7, "hk-filler", h160_to_ss58(FILLER), BT0 + 86_400)]  # registered after the fill
+    assert (await check(fake, e, later)).trade.hotkey is None
+    two = [*SEATS, S.MinerSeat(3, "hk-second", h160_to_ss58(FILLER), BT0 - 1)]  # the earliest seat is paid, once
+    assert (await check(fake, e, two)).trade.hotkey == "hk-filler"
+
+
+async def test_a_trade_listed_twice_or_added_by_two_miners_counts_once() -> None:
+    fake = Fake()
+    e = trade(fake)
+    by_miner = replace(e, source="miner hk-filler")
+    checker = S.Checker(DEP, fake, ON, DAY)
+    trades, details, errors = await S.check_day(checker, [e, e, by_miner], SEATS, past_deadline=False)
+    assert [t.reason for t in trades] == [None, "already counted", "already counted"] and not errors
+    assert swap_scores(trades, ON) == {"hk-filler": pytest.approx(trade_score(trades[0], ON))}
+
+
+async def test_an_invalid_list_entry_does_not_hide_a_valid_addition() -> None:
+    fake = Fake()
+    e = trade(fake)
+    wrong = replace(e, filler=CUSTOMER)  # the list names the wrong filler
+    trades, _, _ = await S.check_day(
+        S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS, False
+    )
+    assert trades[0].reason is not None and trades[1].reason is None
+
+
+async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
+    fake = Fake()
+    missed = trade(fake)
+    rows = [missed.as_dict()]
+    doc = {
+        "additions": [
+            {"hotkey": "hk-filler", "day": DAY, "trades": rows, "time_ms": T0 * 1000 + 87_000_000, "signature": "0xok"}
+        ]
+    }
+    cutoff = (T0 + 86_400 + 3 * 3600) * 1000
+    signed = lambda message, signature, hotkey: signature == "0xok" and "kokoah-swap-add-1 day=2026-12-20" in message  # noqa: E731
+    entries, dropped = S.parse_additions(doc, DAY, {"hk-filler"}, cutoff, signed)
+    assert len(entries) == 1 and not dropped and entries[0].source == "miner hk-filler"
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, False)
+    assert trades[0].reason is None and trades[0].hotkey == "hk-filler"
+    # unsigned, unregistered or late additions are dropped
+    for bad in ({"signature": "0xno"}, {"hotkey": "hk-stranger"}, {"time_ms": cutoff + 1}, {"day": "2026-12-19"}):
+        doc_bad = {"additions": [{**doc["additions"][0], **bad}]}
+        assert S.parse_additions(doc_bad, DAY, {"hk-filler"}, cutoff, signed)[0] == []
+
+
+async def test_wash_trades_score_but_always_lose_money() -> None:
+    fake = Fake()
+    c = await check(fake, trade(fake, customer=FILLER, delay=0))
+    assert c.trade.reason is None
+    score = swap_scores([c.trade], ON)
+    for price in (0.5, 2.0, 50.0):  # whatever the alpha price, the emission is worth less than the fee paid
+        assert swap_emission_alpha(score, price, ON) * price < 1000.0 * 0.0075
+
+
+async def test_a_coin_priced_by_its_feed_rounds() -> None:
+    fake = Fake()
+    phase = 3 << 64
+    rounds = {i: (3000 + i, T0 + 3600 * (i - 1)) for i in range(1, 21)}  # one round an hour, the last at 19:00
+    head = encode(["uint80", "int256", "uint256", "uint256", "uint80"], [phase | 20, 3020 * 10**8, 0, rounds[20][1], 0])
+    fake.calls[("base", ETH_FEED, S.calldata("latestRoundData()", [], []), "latest")] = "0x" + head.hex()
+    fake.calls[("base", ETH_FEED, S.calldata("decimals()", [], []), "latest")] = "0x" + encode(["uint8"], [8]).hex()
+    for i, (answer, updated) in rounds.items():
+        data = S.calldata("getRoundData(uint80)", ["uint80"], [phase | i])
+        row = encode(["uint80", "int256", "uint256", "uint256", "uint80"], [phase | i, answer * 10**8, 0, updated, 0])
+        fake.calls[("base", ETH_FEED, data, "latest")] = "0x" + row.hex()
+    e = trade(fake, token=S.NATIVE, decimals=18, amount=10**18, coin_usd=3005.0, at=5 * 3600 - 1)
+    c = await check(fake, e)
+    assert c.trade.reason is None and c.detail["coin_usd"] == 3005.0 and c.trade.size_usd == pytest.approx(3005.0)
+    stale = trade(fake, token=S.NATIVE, decimals=18, amount=10**18, coin_usd=3020.0, at=86_000)  # 5 h after round 20
+    assert (await check(fake, stale)).trade.reason == "no fresh ETH price at the lock"
+
+
+async def test_a_day_that_crosses_an_rpc_failure() -> None:
+    fake = Fake()
+    e = trade(fake)
+    fake.down.add("base")
+    checker = S.Checker(DEP, fake, ON, DAY)
+    with pytest.raises(ReadError):  # before the deadline: the day waits and is tried again
+        await S.check_day(checker, [e], SEATS, past_deadline=False)
+    trades, _, errors = await S.check_day(checker, [e], SEATS, past_deadline=True)
+    assert trades[0].reason is not None and trades[0].reason.startswith("unreadable") and errors
+    fake.down.clear()
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, past_deadline=False)
+    assert trades[0].reason is None and not errors
+
+
+async def test_a_leg_that_is_not_final_is_waited_for() -> None:
+    fake = Fake()
+    e = trade(fake)
+    fake.finalized["base"] = 1
+    with pytest.raises(ReadError):
+        await check(fake, e)
+
+
+def test_the_list_format() -> None:
+    entry = {
+        "id": h(1), "filler": FILLER, "chain": "base", "lock_tx": h(2), "claim_tx": h(3),
+        "bittensor_lock_tx": h(4), "bittensor_deliver_tx": h(5),
+    }  # fmt: skip
+    entries, dropped = S.parse_list({"version": 1, "day": DAY, "trades": [entry, {**entry, "id": "0x12"}]}, DAY)
+    assert len(entries) == 1 and len(dropped) == 1
+    with pytest.raises(ValueError):
+        S.parse_list({"version": 1, "day": "2026-12-19", "trades": []}, DAY)
+    assert json.loads(json.dumps(entries[0].as_dict())) == {**entry, "filler": FILLER}
+
+
+def test_the_deployments_ship_empty_for_mainnet() -> None:
+    assert S.deployment_for("finney") is None
