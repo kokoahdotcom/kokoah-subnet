@@ -141,12 +141,18 @@ class Rpc:
         every endpoint of the right chain answered null: a null beside an endpoint that failed is a ReadError (tried
         again later). An endpoint of another chain is not one of the chain's endpoints. An endpoint whose last read
         got no answer at all is asked after the others (still asked when they fail), so a dead endpoint costs its
-        retries once, not on every read; the order never changes what is returned."""
+        retries once, not on every read; the order never changes what is returned. Nor is it asked to confirm a null:
+        the null stays unconfirmed, as beside any endpoint that failed."""
         errors: list[str] = []
         skipped: list[str] = []
         nulls = failed = 0
         order = [u for u in self.urls if u not in self._quiet] + [u for u in self.urls if u in self._quiet]
         for url in order:
+            if confirm_null and nulls and url in self._quiet:
+                # a null so far, and an endpoint that gave no answer earlier in the run: not asked again for it (its
+                # retries would be spent on every unknown transaction); the null stays unconfirmed (a ReadError)
+                errors.append(f"{self.name} {url}: no answer earlier in this run")
+                continue
             try:
                 result = await self._once(url, method, params)
             except WrongChain as exc:

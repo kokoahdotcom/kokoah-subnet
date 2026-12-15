@@ -788,13 +788,19 @@ async def test_a_dead_endpoint_is_asked_after_the_others_and_never_holds_every_r
         asked.append(url)
         if (url == a and not a_up[0]) or (url == b and not b_up[0]):
             raise httpx.ConnectError("no route", request=request)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x01"})
+        result = None if body["method"] == "eth_getTransactionReceipt" else "0x01"  # an unknown transaction
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         rpc = Rpc("base", [a, b], http, min_interval_s=0, attempts=3, backoff_s=0)
         for _ in range(10):
             assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
         assert asked.count(a) == 3 and asked.count(b) == 10  # a's three tries, once
+        asked.clear()
+        for i in range(10):  # unknown transactions (as made-up entries name): b's null is not confirmed by asking a
+            with pytest.raises(ReadError):
+                await rpc.call("eth_getTransactionReceipt", [h(i)], confirm_null=True)
+        assert asked == [b] * 10
         asked.clear()
         b_up[0], a_up[0] = False, True  # b dies, a comes back: a is still asked when b fails
         assert await rpc.call("eth_call", [{}, "latest"]) == "0x01"
@@ -811,6 +817,8 @@ async def test_a_refused_call_is_an_answer_and_resets_the_silent_count() -> None
         body = json.loads(request.content)
         if script[0] == "silent":
             raise httpx.ConnectError("no route", request=request)
+        if body["method"] == "eth_chainId":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": hex(8453)})
         error = {"code": -32603, "message": 'evm error: Other("SubnetNotExists")'}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": error})
 
@@ -819,7 +827,8 @@ async def test_a_refused_call_is_an_answer_and_resets_the_silent_count() -> None
         for r in reader.rpcs.values():
             r.attempts, r.backoff_s = 1, 0
         while script:
-            with pytest.raises((ReadError, Reverted)):
+            expected = Unreachable if script[0] == "silent" else Reverted  # the call itself refused
+            with pytest.raises(expected):
                 await reader._call("base", "eth_call", [{}, "latest"])
             script.pop(0)
         assert "base" not in reader.down
