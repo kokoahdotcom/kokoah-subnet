@@ -1,11 +1,11 @@
-"""The swap track's part of a scored day (specification section 17): Kokoah Swap's list and the miners' additions,
-fetched once the day closes, then every entry checked on chain (`swap.py`).
+"""The swap track's part of a scored day (specification section 17): a swap day's Kokoah Swap list and the miners'
+additions, then every entry checked on chain (`swap.py`).
 
-The list is waited for until `swap_list_deadline_hours` after the day ends, like the builder file: before then a
-missing list, an unreachable service or an unreadable chain leaves the day for a later attempt; after it, the day is
-scored with what could be read, and each gap is recorded as an error. Who is paid comes from the subnet as it was
-at the day's last block, read from the validator's own node, so every validator finds the same seats whenever it
-scores. Nothing here runs while the track is off.
+A swap day is scored with the next day, when that day is scored: by then its list is long published and every leg is
+final, so nothing here waits. A list or additions that cannot be fetched, and an entry that cannot be read, are
+recorded as errors and the swap day is scored with what could be read; the traders' day never waits for the swap
+side. Who is paid comes from the subnet as it was at the swap day's last block, read from the validator's own node, so
+every validator finds the same seats whenever it scores. Nothing here runs while the track is off.
 """
 
 from __future__ import annotations
@@ -46,11 +46,10 @@ def day_end_s(day: str) -> float:
 
 @dataclass
 class SwapInputs:
-    """What was published for the day: the list's entries and the additions as served (checked once the hotkeys
+    """What was published for the swap day: the list's entries and the additions as served (checked once the hotkeys
     are known)."""
 
     dep: SwapDeployment | None
-    past_deadline: bool
     entries: list[Entry] = field(default_factory=list)
     list_sha256: str = ""
     additions_doc: Any = None
@@ -61,23 +60,14 @@ class SwapInputs:
 @dataclass
 class SwapResult:
     scores: dict[str, float]  # by miner hotkey, USD
-    record: dict[str, Any]  # the day's swap section, for the published artifact
+    record: dict[str, Any]  # the swap day's section, for the published artifact
     errors: list[str]
 
 
-async def fetch_swap_inputs(
-    network: str, deployment_path: str, day: str, params: Params, clock: float, http: httpx.AsyncClient
-) -> SwapInputs | None:
-    """None while the swap track is off for `day`. Raises NotPublished while the list (or the additions) are still
-    awaited."""
-    if not params.swap_on(day):
-        return None
+async def fetch_swap_inputs(network: str, deployment_path: str, day: str, http: httpx.AsyncClient) -> SwapInputs:
+    """The swap day's list and additions, fetched once (never waited for): what cannot be fetched is recorded."""
     dep = deployment_for(network, deployment_path or None)
-    end = day_end_s(day)
-    if clock < end + params.swap_score_after_hours * 3600:
-        raise NotPublished(f"{day}'s swaps are scored {params.swap_score_after_hours:g} h after it ends")
-    past = clock >= end + params.swap_list_deadline_hours * 3600
-    out = SwapInputs(dep, past)
+    out = SwapInputs(dep)
     if dep is None:
         out.notes.append(f"Kokoah Swap is not deployed on {network}: no swap scores")
         return out
@@ -86,15 +76,11 @@ async def fetch_swap_inputs(
         out.entries, dropped = parse_list(doc, day)
         out.notes.extend(dropped)
     except (NotPublished, httpx.HTTPError, ValueError) as exc:
-        if not past:
-            raise NotPublished(f"no swap list for {day} yet: {exc}") from exc
         out.errors.append(f"swap list: {exc}; scored without it")
     if dep.additions_url:
         try:
             out.additions_doc, _ = await fetch_json(http, dep.additions_url.format(day=day))
         except (NotPublished, httpx.HTTPError, ValueError) as exc:  # the service answers every day, empty or not
-            if not past:
-                raise NotPublished(f"swap additions for {day} unavailable: {exc}") from exc
             out.errors.append(f"swap additions: {exc}; scored without them")
     return out
 
@@ -110,20 +96,19 @@ async def score_swap_day(
     reader: Reader | None = None,
     http: httpx.AsyncClient | None = None,
 ) -> SwapResult:
-    """Every entry checked, the scores by hotkey, and the day's swap section. `seats`: the subnet's UIDs at the day's
-    last block, or how to read them (from the validator's own node, read only when the day has entries). Raises
-    ReadError (before the deadline) when a chain could not be read."""
+    """Every entry checked, the scores by hotkey, and the swap day's section. `seats`: the subnet's UIDs at the swap
+    day's last block, or how to read them (from the validator's own node, read only when the day has entries)."""
     entries = list(inputs.entries)
     notes, errors = list(inputs.notes), list(inputs.errors)
     if inputs.dep is None:
-        return SwapResult({}, {"deployed": False, "notes": notes}, errors)
+        return SwapResult({}, {"day": day, "deployed": False, "notes": notes}, errors)
     if callable(seats):
         seats = list(await seats()) if entries or inputs.additions_doc is not None else []
     own = reader is None
     chain_reader: Reader = reader if reader is not None else ChainReader(inputs.dep, http)
     try:
         if inputs.additions_doc is not None:
-            cutoff_ms = int((day_end_s(day) + params.swap_score_after_hours * 3600) * 1000)
+            cutoff_ms = int((day_end_s(day) + params.swap_scored_after_hours * 3600) * 1000)
             try:
                 registered = {s.hotkey: s.coldkey for s in seats}
                 added, dropped = parse_additions(inputs.additions_doc, day, registered, cutoff_ms)
@@ -131,9 +116,7 @@ async def score_swap_day(
                 notes.extend(dropped)
             except ValueError as exc:
                 errors.append(f"swap additions: {exc}")
-        trades, details, read_errors = await check_day(
-            Checker(inputs.dep, chain_reader, params, day), entries, seats, inputs.past_deadline
-        )
+        trades, details, read_errors = await check_day(Checker(inputs.dep, chain_reader, params, day), entries, seats)
     finally:
         if own and isinstance(chain_reader, ChainReader):
             await chain_reader.aclose()
@@ -142,6 +125,7 @@ async def score_swap_day(
     for t, d in zip(trades, details, strict=True):
         d["score_usd"] = trade_score(t, params) if d.get("reason") is None else 0.0
     record = {
+        "day": day,
         "deployed": True,
         "list_sha256": inputs.list_sha256,
         "list_entries": len(inputs.entries),

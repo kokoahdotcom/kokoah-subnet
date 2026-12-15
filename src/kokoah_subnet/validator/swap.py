@@ -828,13 +828,11 @@ async def check_day(
     checker: Checker,
     entries: Sequence[Entry],
     seats: Sequence[MinerSeat],
-    past_deadline: bool,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
     """Every entry checked, in order (the list's first, then the miners' additions): the first entry of a trade that
     passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as already
-    counted, and an exact repeat of an entry is not read again. A list entry whose read fails waits for a retry until
-    the deadline, after it the entry scores nothing; a miner's addition that cannot be read scores nothing at once
-    (its reads never hold the day)."""
+    counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the endpoints'
+    retries) scores nothing and is recorded: the swap side never holds the day."""
     trades: list[SwapTrade] = []
     details: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -850,8 +848,6 @@ async def check_day(
         try:
             c = await checker.check(e, seats)
         except ReadError as exc:
-            if not past_deadline and e.source == "list":
-                raise
             errors.append(f"{e.trade_id}: unreadable: {exc}")
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason

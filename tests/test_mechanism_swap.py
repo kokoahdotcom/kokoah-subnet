@@ -1,5 +1,5 @@
 """The swap track (specification section 17): the swap pool first, capped by what the scored swaps earned and by
-`swap_share_max`; the rest split exactly as the trading pools; off until `swap_from`."""
+`swap_share_max`; the rest split exactly as the trading pools; off until the day after `swap_from`."""
 
 import random
 from dataclasses import replace
@@ -14,7 +14,7 @@ from kokoah_subnet.mechanism.day import DayInputs, MinerInputs, score_day
 from kokoah_subnet.mechanism.swap import SwapTrade, speed_factor, swap_emission_alpha, swap_scores, trade_score
 
 POOL = DEFAULT.miner_pool_alpha
-ON = replace(DEFAULT, swap_from="2026-10-20")
+ON = replace(DEFAULT, swap_from="2026-10-19")  # day 1 pays the swaps of 2026-10-19
 DAY = 1  # 2026-10-20
 
 
@@ -58,8 +58,11 @@ def day_inputs(
 # --- off until launch -------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("params", [DEFAULT, replace(DEFAULT, swap_from="2026-10-21")])
+@pytest.mark.parametrize(
+    "params", [DEFAULT, replace(DEFAULT, swap_from="2026-10-21"), replace(DEFAULT, swap_from="2026-10-20")]
+)
 def test_off_or_before_the_start_day_the_weights_are_exactly_today(params: Params) -> None:
+    # the start day itself still pays no swaps: its swaps are paid with the next day
     today = score_day(day_inputs(), DEFAULT)
     with_swaps = score_day(day_inputs({"s": 500.0, "ha": 50.0}), params)
     assert with_swaps.weights("burn") == today.weights("burn")
@@ -146,8 +149,7 @@ def test_the_fallback_is_unchanged() -> None:
 
 def test_the_day_without_trading_rule_is_unchanged() -> None:
     # a day without any trading pays the trading pool by the last trading day's credit, as today
-    day = replace(DEFAULT, swap_from="2026-12-01").day_of(50)  # 2026-12-08, after `no_smoothing_from`
-    params = replace(DEFAULT, swap_from=day)
+    params = replace(DEFAULT, swap_from="2026-12-01")  # the day before is a swap day
     last = MinerState(qualified=True, qual_trades=3, qual_notional=5_000.0, last_weight=4.0)
     idle = DayInputs(
         day_index=50,
@@ -220,4 +222,9 @@ def test_unsafe_settings_are_refused() -> None:
     with pytest.raises(ValueError):
         Params(swap_share_max=1.0)
     with pytest.raises(ValueError):
-        Params(swap_settle_hours=4.0)  # must settle before the day is scored
+        Params(swap_settle_hours=24.0)  # must settle within the day after
+    assert (
+        DEFAULT.swap_day("2026-10-20") is None
+        and replace(DEFAULT, swap_from="2026-10-19").swap_day("2026-10-20") == "2026-10-19"
+    )  # a swap day is paid with the next day
+    assert DEFAULT.swap_scored_after_hours == 25.0  # its additions close then: 01:00 UTC the day after next

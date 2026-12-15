@@ -114,8 +114,6 @@ def scoring_due(
     end_s = datetime.strptime(target, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() + 86_400
     if params.recorded_proof(target) and clock < end_s + params.score_after_hours * 3600:
         return False
-    if params.swap_on(target) and clock < end_s + params.swap_score_after_hours * 3600:
-        return False  # the swap track's list and additions close then (section 17)
     return clock - float(store.get_meta(f"attempt:{target}", "0") or 0) >= cfg.retry_missing_s
 
 

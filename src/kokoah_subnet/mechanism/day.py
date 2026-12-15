@@ -294,7 +294,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
         volume_weights = {w.m.hotkey: w.phi_hat for w in work if w.eligible}
     swap: dict[str, float] = {}
     earned = 0.0
-    if params.swap_on(day):  # off: the pools are exactly the trading pools
+    if params.swap_day(day) is not None:  # the day before's swaps; off: the pools are exactly the trading pools
         swap = {hk: v for hk, v in inputs.swap_scores.items() if v > 0}
         earned = swap_emission_alpha(swap, inputs.swap_price_usd, params)
     allocation = allocate(volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha, swap, earned)

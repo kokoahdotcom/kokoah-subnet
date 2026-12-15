@@ -367,14 +367,15 @@ async def collect_and_score(
     clock = now_ts if now_ts is not None else datetime.now(tz=UTC).timestamp()
     if proof_day and clock * 1000 < end_ms + params.score_after_hours * 3_600_000:
         raise NotPublished(f"{day} is scored {params.score_after_hours:g} h after it ends")
-    # the swap track (section 17): its list is waited for first, so a day it is not ready for reads nothing else
+    # the swap track (section 17): the day before's swaps are paid with this day, read once and never waited for
+    swap_day = params.swap_day(day)
     swap_in = None
-    if params.swap_on(day):
+    if swap_day is not None:
         if swap_http is not None:
-            swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_http)
+            swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, swap_day, swap_http)
         else:
             async with httpx.AsyncClient(timeout=30) as swap_client:
-                swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, day, params, clock, swap_client)
+                swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, swap_day, swap_client)
     away_s = 2 * max(cfg.retry_missing_s, cfg.poll_s)
     past_deadline = clock >= retry_deadline(store, day, clock, end_ms, params, cfg.retry_grace_hours, away_s)
     lookups = Lookups()
@@ -563,31 +564,37 @@ async def collect_and_score(
     price_tao = (
         sum(p for _, p in samples) / len(samples) if samples else await mean_price_tao(client, cfg.netuid, blocks)
     )
-    tao_usd, mark_source, tao_usd_high = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
+    tao_usd, mark_source, _ = await tao_usd_mark(hl, cfg.tao_coin, cfg.tao_usd_fallback, start_ms, end_ms)
     store.put_tao_mark(day, mark_source, tao_usd)
     price_usd = price_tao * tao_usd
-    # the swap pool's earnings are converted at the day's highest sampled alpha price and highest hourly TAO close:
-    # a price that moved during the day never makes a trade earn more than its cap (section 17). Only the day's own
-    # samples and candles count, so every validator converts alike: without them the day waits until the swap
-    # deadline, and after it the swap pool pays nothing that day
+    # the swap pool's earnings are converted at the swap day's highest sampled alpha price and highest hourly TAO
+    # close: a price that moved during that day never makes a trade earn more than its cap (section 17). Only the swap
+    # day's own samples and candles count, so every validator converts alike: without them the swap pool pays nothing
     swap_price_usd = 0.0
     swap_result = None
-    if swap_in is not None:
-        if samples and mark_source.endswith(DAY_CANDLES) and tao_usd_high > 0:
-            swap_price_usd = max(p for _, p in samples) * tao_usd_high
-        elif not swap_in.past_deadline:
-            raise NotPublished(f"{day}'s swap pool waits for the day's own price samples and TAO candles")
+    if swap_in is not None and swap_day is not None:
+        swap_start_ms, swap_end_ms = day_bounds_ms(swap_day)
+        swap_blocks = day_sample_blocks(
+            snap.block, now.timestamp(), swap_start_ms / 1000, snap.tempo, params.price_samples
+        )
+        swap_samples = await price_samples(client, cfg.netuid, swap_blocks)
+        _, swap_source, swap_tao_high = await tao_usd_mark(
+            hl, cfg.tao_coin, cfg.tao_usd_fallback, swap_start_ms, swap_end_ms
+        )
+        if swap_samples and swap_source.endswith(DAY_CANDLES) and swap_tao_high > 0:
+            swap_price_usd = max(p for _, p in swap_samples) * swap_tao_high
 
         day_end_seats: list[MinerSeat] = []
 
         async def seats_at_day_end() -> list[MinerSeat]:
-            at = await snapshot(client, cfg.netuid, await day_end_block(client, store, day, snap.block))
+            assert swap_day is not None
+            at = await snapshot(client, cfg.netuid, await day_end_block(client, store, swap_day, snap.block))
             day_end_seats[:] = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
             return day_end_seats
 
-        swap_result = await score_swap_day(swap_in, day, seats_at_day_end, params, swap_reader, swap_http)
-        # a hotkey swapped since the day ended (the same UID, coldkey and registration under a new hotkey) keeps the
-        # day's swap pay: it is paid to the hotkey the weights go to
+        swap_result = await score_swap_day(swap_in, swap_day, seats_at_day_end, params, swap_reader, swap_http)
+        # a hotkey swapped since the swap day ended (the same UID, coldkey and registration under a new hotkey) keeps
+        # that day's swap pay: it is paid to the hotkey the weights go to
         now_at = {x.uid: x for x in snap.neurons}
         moves: dict[str, str] = {}
         for seat in day_end_seats:
@@ -608,7 +615,7 @@ async def collect_and_score(
                 f"the day's swap pay of {from_hk} goes to its new hotkey {to_hk} (hotkey swap)"
             )
         if swap_price_usd <= 0:
-            swap_result.errors.append("no price samples or TAO candles of the day: the swap pool pays nothing")
+            swap_result.errors.append(f"no price samples or TAO candles of {swap_day}: the swap pool pays nothing")
         for message in swap_result.errors:
             store.put_error(day, None, None, "swap", message[:500])
 
@@ -1446,7 +1453,7 @@ async def collect_and_score(
     store.upsert_miners(miner_rows)
 
     published_json = json.loads(result_json(result, fallback_hotkey))
-    if swap_result is not None:  # only on a day the swap track is on: other days' artifacts are unchanged
+    if swap_result is not None:  # only on a day that pays swaps: other days' artifacts are unchanged
         published_json["swap"] = {
             **swap_result.record,
             "price_usd": swap_price_usd,

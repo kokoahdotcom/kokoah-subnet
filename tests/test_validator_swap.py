@@ -17,7 +17,6 @@ from eth_abi.abi import encode
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
 from kokoah_subnet.validator import swap as S
-from kokoah_subnet.validator.builder_feed import NotPublished
 from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc
 from kokoah_subnet.validator.swap_day import SwapInputs, fetch_swap_inputs, score_swap_day
 
@@ -375,7 +374,7 @@ async def test_a_trade_listed_twice_or_added_by_two_miners_counts_once() -> None
     e = trade(fake)
     by_miner = replace(e, source="miner hk-filler")
     checker = S.Checker(DEP, fake, ON, DAY)
-    trades, details, errors = await S.check_day(checker, [e, e, by_miner], SEATS, past_deadline=False)
+    trades, details, errors = await S.check_day(checker, [e, e, by_miner], SEATS)
     assert [t.reason for t in trades] == [None, "already counted", "already counted"] and not errors
     assert swap_scores(trades, ON) == {"hk-filler": pytest.approx(trade_score(trades[0], ON))}
 
@@ -384,9 +383,7 @@ async def test_an_invalid_list_entry_does_not_hide_a_valid_addition() -> None:
     fake = Fake()
     e = trade(fake)
     wrong = replace(e, filler=CUSTOMER)  # the list names the wrong filler
-    trades, _, _ = await S.check_day(
-        S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS, False
-    )
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS)
     assert trades[0].reason is not None and trades[1].reason is None
 
 
@@ -404,7 +401,7 @@ async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
     mine = {"hk-filler": h160_to_ss58(FILLER)}
     entries, dropped = S.parse_additions(doc, DAY, mine, cutoff, signed)
     assert len(entries) == 1 and not dropped and entries[0].source == "miner hk-filler"
-    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, False)
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS)
     assert trades[0].reason is None and trades[0].hotkey == "hk-filler"
     # unsigned, unregistered or late additions are dropped
     for bad in ({"signature": "0xno"}, {"hotkey": "hk-stranger"}, {"time_ms": cutoff + 1}, {"day": "2026-12-19"}):
@@ -444,12 +441,10 @@ async def test_a_day_that_crosses_an_rpc_failure() -> None:
     e = trade(fake)
     fake.down.add("base")
     checker = S.Checker(DEP, fake, ON, DAY)
-    with pytest.raises(ReadError):  # before the deadline: the day waits and is tried again
-        await S.check_day(checker, [e], SEATS, past_deadline=False)
-    trades, _, errors = await S.check_day(checker, [e], SEATS, past_deadline=True)
+    trades, _, errors = await S.check_day(checker, [e], SEATS)  # never waited for: recorded, and scores nothing
     assert trades[0].reason is not None and trades[0].reason.startswith("unreadable") and errors
     fake.down.clear()
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, past_deadline=False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS)
     assert trades[0].reason is None and not errors
 
 
@@ -519,7 +514,7 @@ async def test_a_call_the_chain_refuses_or_cannot_decode_scores_nothing_and_neve
         ref_block = BT0 + (fake.blocks["base"][lock_block] - T0) // 12
         key = next(k for k in fake.calls if k[1] == S.ALPHA_PRECOMPILE and k[3] == ref_block)
         fake.calls[key] = answer
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [refused, empty], SEATS, False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [refused, empty], SEATS)
     assert trades[0].reason is not None and trades[0].reason.startswith("Reverted")
     assert trades[1].reason is not None and not errors and all(trade_score(t, ON) == 0 for t in trades)
 
@@ -564,7 +559,7 @@ async def test_an_unreadable_addition_scores_nothing_at_once() -> None:
         return await Fake.receipt(fake, chain, tx)
 
     fake.receipt = receipt  # type: ignore[method-assign]
-    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [listed, added], SEATS, past_deadline=False)
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [listed, added], SEATS)
     assert trades[0].reason is None and trades[1].reason is not None and trades[1].reason.startswith("unreadable")
     assert len(errors) == 1
 
@@ -577,22 +572,20 @@ async def test_the_seats_are_read_once_and_only_for_a_day_with_entries() -> None
         asked.append(1)
         return SEATS
 
-    empty = await score_swap_day(SwapInputs(dep=DEP, past_deadline=False), DAY, seats_at_day_end, ON, reader=fake)
+    empty = await score_swap_day(SwapInputs(dep=DEP), DAY, seats_at_day_end, ON, reader=fake)
     assert empty.scores == {} and not asked
-    inputs = SwapInputs(dep=DEP, past_deadline=False, entries=[trade(fake)])
+    inputs = SwapInputs(dep=DEP, entries=[trade(fake)])
     result = await score_swap_day(inputs, DAY, seats_at_day_end, ON, reader=fake)
     assert asked == [1] and set(result.scores) == {"hk-filler"} and result.scores["hk-filler"] > 0
 
 
-async def test_an_unreachable_bittensor_endpoint_never_holds_the_day_past_the_deadline() -> None:
+async def test_an_unreachable_bittensor_endpoint_never_holds_the_day() -> None:
     fake = Fake()
     entries = [trade(fake)]
     fake.down.add(S.BITTENSOR)
-    with pytest.raises(ReadError):  # before the deadline the day waits
-        await score_swap_day(SwapInputs(dep=DEP, past_deadline=False, entries=entries), DAY, SEATS, ON, reader=fake)
-    late = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True, entries=entries), DAY, SEATS, ON, reader=fake)
-    assert late.scores == {} and len(late.errors) == 1
-    nothing = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True), DAY, SEATS, ON, reader=fake)
+    down = await score_swap_day(SwapInputs(dep=DEP, entries=entries), DAY, SEATS, ON, reader=fake)
+    assert down.scores == {} and len(down.errors) == 1
+    nothing = await score_swap_day(SwapInputs(dep=DEP), DAY, SEATS, ON, reader=fake)
     assert nothing.scores == {} and not nothing.errors
 
 
@@ -667,7 +660,7 @@ async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:
         assert await reader.tao_usd(7_000_001) is None  # not three numbers: no price
 
 
-async def test_the_days_list_and_additions_are_waited_for_until_the_deadline(tmp_path: Any) -> None:
+async def test_the_days_list_and_additions_are_read_once_and_never_waited_for(tmp_path: Any) -> None:
     dep_file = tmp_path / "dep.json"
     raw = json.loads(json.dumps({**{"list_url": DEP.list_url, "additions_url": DEP.additions_url}}))
     raw["bittensor"] = {"rpc": ["https://bt.example"], "pay_in": PAY_IN}
@@ -683,19 +676,9 @@ async def test_the_days_list_and_additions_are_waited_for_until_the_deadline(tmp
             return httpx.Response(200, json={"version": 1, "day": DAY, "trades": []})
         return httpx.Response(200, json={"day": DAY, "additions": []})
 
-    end = T0 + 86_400
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        with pytest.raises(NotPublished):  # not before 3 h after the day
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 3600, http)
-        with pytest.raises(NotPublished):  # no list yet, before the deadline
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        served["swap.example"] = 200
-        with pytest.raises(NotPublished):  # the additions answer 404: waited for too
-            await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        served["service.example"] = 200
-        got = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 4 * 3600, http)
-        assert got is not None and not got.errors and got.additions_doc == {"day": DAY, "additions": []}
-        served.clear()
-        late = await fetch_swap_inputs("test", str(dep_file), DAY, ON, end + 10 * 3600, http)
-        assert late is not None and late.past_deadline and len(late.errors) == 2  # scored without either
-        assert await fetch_swap_inputs("test", str(dep_file), DAY, DEFAULT, end + 10 * 3600, http) is None
+        missing = await fetch_swap_inputs("test", str(dep_file), DAY, http)
+        assert len(missing.errors) == 2 and not missing.entries  # scored without either, recorded
+        served.update({"swap.example": 200, "service.example": 200})
+        got = await fetch_swap_inputs("test", str(dep_file), DAY, http)
+        assert not got.errors and got.additions_doc == {"day": DAY, "additions": []}
