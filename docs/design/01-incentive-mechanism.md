@@ -46,7 +46,8 @@ miners" below); what they do not earn, and the whole day when there are no swaps
    weighed on its own record; copy trading is never punished. On a day nobody passes, this part joins the activity
    part.
 
-Nothing is capped and nothing is burned (only a day with nobody to pay would go to the burn hotkey).
+Nothing is capped and nothing is burned (only a day with no trader to pay sends the traders' part to the burn
+hotkey).
 
 ## Swap miners
 
@@ -54,8 +55,8 @@ Kokoah Swap settles every trade with two locks, one on each chain, so no one can
 miner wins an order in a sealed auction and fills it with its own funds. Its reward follows the size of the trades it
 fills, with up to 50% more for filling fast; a fill much worse than the market price (more than 2%) earns nothing.
 Each day, swap miners together receive what their swaps earned, and never more than 20% of the day's miner
-emission; the rest stays with the traders. A swap's reward is always worth less than the fee the trade pays, so
-swapping with yourself only loses money.
+emission; the rest stays with the traders. A swap's reward is worth less than the fee the trade pays, at the day's
+price, so swapping with yourself loses money.
 
 Validators check every swap on the chains themselves: both locks, the payment to the miner and the fee. A trade
 Kokoah Swap's daily list misses can be added by the miner, signed with its hotkey; it is checked the same way, and

@@ -327,10 +327,10 @@ and is not public yet; this section will link to it.**
 **How you are paid.** Each settled swap you fill scores its size times 0.225%, and up to 50% more when you lock
 within two minutes of the customer (falling evenly to nothing at 120 seconds). A fill more than 2% worse than the
 pool's price after the fee scores nothing. Every scored dollar earns two dollars of emission, so a swap earns at most
-0.675% of its size, less than its 0.75% fee: filling your own orders only loses money. Each day the swap miners
-together receive what their swaps earned, never more than 20% of the day's miner emission, shared by their scores.
-A trade counts on the UTC day of its Bittensor lock, when both legs completed within 2 hours after that day; the day
-is scored at 03:00 UTC. One UID can earn both as a trader and as a swap miner.
+0.675% of its size at the day's price, less than its 0.75% fee: filling your own orders loses money. Each day the swap
+miners together receive what their swaps earned, never more than 20% of the day's miner emission, shared by their
+scores. A trade counts on the UTC day of its locks: both must be in that day (a trade across midnight does not
+score), and both legs must complete within 2 hours after it. The day is scored at 03:00 UTC. One UID can earn both as a trader and as a swap miner.
 
 **Which UID is paid.** The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if
 the coldkey has several). A fill made before the UID was registered, after it was deregistered, or by a seat's earlier
@@ -351,4 +351,5 @@ kokoah-subnet swap add --service https://api.kokoah.com/miners --day 2026-12-20 
 ```
 
 Validators check every trade on the chains, wherever it was listed: a trade that is not real, not yours or not
-settled earns nothing, and each trade counts once. Up to 10 additions a day, 200 trades each.
+settled earns nothing, and each trade counts once. Only your own fills count (the filler address's mapped account
+is your hotkey's coldkey). Up to 5 additions a day, 20 trades each.

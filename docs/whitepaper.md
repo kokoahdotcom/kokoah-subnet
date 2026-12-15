@@ -192,8 +192,8 @@ after, and so on); what was still due of it is paid alongside the new days' cred
 November to 13 December, and is gone from 14 December.
 
 **The swap reward.** Swap miners are paid first. A settled swap scores its size times 0.225%, up to 50% more for a
-miner that fills at once, and earns two dollars of emission per dollar scored: at most 0.675% of its size, always less
-than the 0.75% fee the trade pays, so swapping with oneself only loses money. A fill more than 2% worse than the
+miner that fills at once, and earns two dollars of emission per dollar scored: at most 0.675% of its size at the
+day's price, less than the 0.75% fee the trade pays, so swapping with oneself loses money. A fill more than 2% worse than the
 market after the fee scores nothing. Each day the swap miners together receive what their swaps earned, at most 20%
 of the day's miner emission, shared by their scores; whatever they do not earn stays with the traders, and nothing of
 it is burned. The rewards below share what remains (all of it on a day without swaps).
@@ -453,7 +453,7 @@ pay_i,d   = V_d × Φ̂_i,d / Σ_j Φ̂_j,d  +  S_d × w_i,d / Σ_j w_j,d  +  W_
 Swaps: a settled trade `t` filled by miner `i` scores `q_t = size_t × 0.00225 × (1 + 0.5 × max(0, 1 − s_t / 120))`,
 `s_t` the seconds from the customer's lock to the miner's, 0 if the fill was more than 2% worse than the pool after
 the 0.75% fee; `q_i,d` is the sum over the day's trades, and `E_d = 2 × Σ_i q_i,d / p_swap` with `p_swap` the day's
-highest sampled alpha price in USD.
+highest sampled alpha price in USD (the highest sampled pool rate times the highest hourly TAO/USD close).
 
 Skill, from the daily returns of the days after the join day (the UTC day, by the chain's block time, of the later
 of the block that accepted the link and the hotkey's registration block),
