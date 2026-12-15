@@ -415,3 +415,20 @@ def test_the_list_format() -> None:
 
 def test_the_deployments_ship_empty_for_mainnet() -> None:
     assert S.deployment_for("finney") is None
+
+
+@pytest.mark.parametrize("seconds_per_block", [12, 1, 0.25])
+async def test_the_bittensor_block_at_a_time_whatever_the_block_time(seconds_per_block: float) -> None:
+    class Blocks(Fake):
+        async def block(self, chain: str, number: int | str) -> dict[str, Any]:
+            assert isinstance(number, int)
+            return {"number": hex(number), "timestamp": hex(T0 + int((number - BT0) * seconds_per_block))}
+
+    reader = Blocks()
+    for back in (0, 1, 11, 12, 13, 600, 7_200):
+        near = BT0 + 10_000
+        near_ts = T0 + int(10_000 * seconds_per_block)
+        n = await S.bittensor_block_at(reader, near_ts - back, near, near_ts)
+        stamp = T0 + int((n - BT0) * seconds_per_block)
+        after = T0 + int((n + 1 - BT0) * seconds_per_block)
+        assert stamp <= near_ts - back < after

@@ -420,19 +420,35 @@ async def _final_leg(reader: Reader, chain: str, tx: str, what: str, finalized: 
 
 
 async def bittensor_block_at(reader: Reader, ts: int, near: int, near_ts: int) -> int:
-    """The last Bittensor block stamped at or before `ts`, searched from a known block `near` (12 s a block)."""
-    n = max(1, near - max(0, (near_ts - ts)) // 12)
-    for _ in range(64):
-        t = _int((await reader.block(BITTENSOR, n))["timestamp"])
-        if t > ts:
-            n = max(1, n - max(1, (t - ts) // 12))
-            continue
-        nxt = _int((await reader.block(BITTENSOR, n + 1))["timestamp"])
-        if nxt <= ts:
-            n += max(1, (ts - nxt) // 12)
-            continue
-        return n
-    raise ReadError(f"bittensor: no block found for time {ts}")
+    """The last Bittensor block stamped at or before `ts`, from a known block `near`: bracketed with a first guess at
+    12 s a block, widened by doubling, then halved (block times only grow, so every validator finds the same)."""
+
+    async def stamp(n: int) -> int:
+        return _int((await reader.block(BITTENSOR, n))["timestamp"])
+
+    if near_ts <= ts:
+        lo, step = near, 1
+        hi = near + step
+        while await stamp(hi) <= ts:
+            lo, step = hi, step * 2
+            hi = near + step
+            if step > 1 << 24:
+                raise ReadError(f"bittensor: no block found for time {ts}")
+    else:
+        hi, step = near, max(1, (near_ts - ts) // 12)
+        lo = max(1, near - step)
+        while lo > 1 and await stamp(lo) > ts:
+            hi, step = lo, step * 2
+            lo = max(1, near - step)
+        if await stamp(lo) > ts:
+            raise ReadError(f"bittensor: no block at or before time {ts}")
+    while hi - lo > 1:  # stamp(lo) <= ts < stamp(hi)
+        mid = (lo + hi) // 2
+        if await stamp(mid) <= ts:
+            lo = mid
+        else:
+            hi = mid
+    return lo
 
 
 class FeedPrices:
