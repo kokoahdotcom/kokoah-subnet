@@ -658,11 +658,13 @@ fee of 0.75% of every trade goes to Kokoah's treasury. The swap track counts fro
 the release that switches it on); before it, every pool and weight is exactly as without it.
 
 **Who is a swap miner.** An EVM address whose mapped account (`blake2_256("evm:" ‖ address)`, the chain's own
-mirror of the address) is the coldkey of a UID on the subnet. The subnet is read as it stands at the day's last block,
-so every validator finds the same seats whenever it scores. A fill pays that coldkey's UID registered at or before
+mirror of the address) is the coldkey of a UID on the subnet. The subnet is read as it stands at the day's last block
+(found on the validator's own node by the blocks' timestamps), so every validator finds the same seats whenever it
+scores. A fill pays that coldkey's UID registered at or before
 the block of the trade's Bittensor lock (the earliest such registration, then the lowest UID): a seat registered
 after the fill, a deregistered seat, or a seat reused by another coldkey is never paid for it. After a coldkey swap,
-the fills that count are those of the new coldkey's mapped address. Swap miners need no binding.
+the fills that count are those of the new coldkey's mapped address. A hotkey swapped after the day ends (the same UID,
+coldkey and registration) keeps the day's swap pay. Swap miners need no binding.
 
 **The swap pool (§5).**
 
@@ -687,8 +689,10 @@ in the trading pool; nothing of the swap pool is burned.
 
 **Pay-in and cash-out.** In a pay-in the customer's outside lock pays the filler, and the filler's Bittensor lock
 delivers TAO, alpha or Gamma to the customer; in a cash-out the customer's Bittensor lock delivers TAO or alpha to the
-filler's coldkey, and the filler's outside lock pays the customer. Whoever locked first is the customer (a tie is a
-pay-in). What the customer got is compared with the pool at the customer's lock, after the fee:
+filler's coldkey, and the filler's outside lock pays the customer. When the addresses fit both roles (one address
+on both sides), whoever locked first is the customer; in the same second, the filler's lock is the one that runs
+longer (a filler always locks until after the customer's deadline, which the customer checks), and equal deadlines
+score nothing. What the customer got is compared with the pool at the customer's lock, after the fee:
 
 ```
 pay-in    delivered  vs  simSwapTaoForAlpha / simMintGamma / TAO of (size × (1 − 0.0075) / TAO_USD)
@@ -701,8 +705,10 @@ cash-out  coin paid to the customer (USD)  vs  (simSwapAlphaForTao(alpha) or the
 stamped in that day too (a lock, and the one fee it paid, count on one day only: a trade whose two locks are on both
 sides of midnight does not score), and both legs completed (the outside lock claimed, the Bittensor lock delivered)
 in blocks stamped within 2 hours after that day ends. While the track is on, the whole day, trading included, is
-scored 3 hours after it ends (not 1, §3). Only final blocks are read. Every validator gets the same result whenever
-it runs.
+scored 3 hours after it ends (not 1, §3). Only final blocks are read. Every validator that can read every entry
+gets the same result whenever it runs. Only reads that still fail can differ between validators: a list entry 9
+hours after the day, an addition at once, and a day whose own price samples or TAO candles are still missing 9 hours
+after it (its swap pool then pays nothing). Each is recorded.
 
 **Finding the trades.** Validators do not scan whole chains.
 
@@ -740,8 +746,8 @@ release.
 
 **Reads.** Free public endpoints only: each chain's own endpoint and community fallbacks, paced and retried. A
 trade takes a few receipt and block reads on each chain; no past-block state is read on the outside chains. Each
-endpoint's chain id is checked before it is used, and "no such transaction" is taken only when every endpoint says
-so. The past
+endpoint's chain id is checked before it is used (an endpoint of another chain is skipped), a malformed answer is
+asked of the next endpoint, and "no such transaction" is taken only when every endpoint of the chain says so. The past
 blocks read are Bittensor's (the pool and TAO/USD at the customer's lock), from a public archive endpoint.
 
 **Settings, agreed by all validators (in the release):** for each chain its id and endpoints, the `HashEscrow`

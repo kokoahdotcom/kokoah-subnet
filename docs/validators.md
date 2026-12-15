@@ -242,9 +242,12 @@ All times are UTC.
    Arbitrum, BNB Chain and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for coin
    prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
    endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
-   the same for every validator. A missing list, an unreachable service or a failed read is retried until 09:00 UTC;
-   after that the day is scored with what could be read, and each gap is recorded as a `swap` error. The day's
-   artifact has a `swap` section: every entry, its checks and score, and the swap pool.
+   the same for every validator. A missing list, an unreachable service, a list entry that cannot be read, or the
+   day's own alpha price samples and TAO candles still missing are waited for until 09:00 UTC; after that the day is
+   scored with what could be read (without the day's prices, the swap pool pays nothing), and each gap is recorded as
+   a `swap` error. A miner's addition that cannot be read scores nothing at once. The subnet's seats at the day's last
+   block are read from the validator's own node. The day's artifact has a `swap` section: every entry, its checks and
+   score, and the swap pool.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long
    scoring pass runs: scoring runs beside the loop, on a connection of its own. The SDK follows the subnet's
    settings, including commit-reveal.
