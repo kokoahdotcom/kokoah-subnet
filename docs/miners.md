@@ -328,18 +328,19 @@ and is not public yet; this section will link to it.**
 within two minutes of the customer (falling evenly to nothing at 120 seconds). A fill more than 2% worse than the
 pool's price after the fee scores nothing. Every scored dollar earns two dollars of emission, so a swap earns at most
 0.675% of its size at the day's price, less than its 0.75% fee: filling your own orders loses money. Each day the swap
-miners together receive what their swaps earned, never more than 20% of the day's miner emission, shared by their
-scores. A trade counts on the UTC day of its locks: both must be in that day (a trade across midnight does not
+miners together receive what their swaps earned, never more than 20% of the next day's miner emission, shared by
+their scores. A trade counts on the UTC day of its locks: both must be in that day (a trade across midnight does not
 score), and both legs must complete within 2 hours after it. If your lock lands in the same second as the
-customer's, it counts when it runs longer than the customer's lock, as the swap miner software sets it. The day is
-scored at 03:00 UTC. One UID can earn both as a trader and as a swap miner.
+customer's, it counts when it runs longer than the customer's lock, as the swap miner software sets it. A day's
+swaps are scored and paid with the next day, at 01:00 UTC the day after that. One UID can earn both as a trader and
+as a swap miner.
 
 **Which UID is paid.** The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if
 the coldkey has several). A fill made before the UID was registered, after it was deregistered, or by a seat's earlier
 owner is never paid. After a coldkey swap, fill from the address whose mirror is the new coldkey.
 
 **A trade the daily list missed.** Validators find each day's trades in Kokoah Swap's daily list. If one of yours is
-missing, add it before 03:00 UTC the day after, signed by your hotkey, with the trade's hash and the hashes of its
+missing, add it before it is scored (01:00 UTC two days after the trade's day), signed by your hotkey, with the trade's hash and the hashes of its
 four transactions (the lock and the claim on the outside chain, the lock and the delivery on Bittensor), in a JSON
 list:
 
