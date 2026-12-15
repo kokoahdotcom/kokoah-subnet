@@ -24,6 +24,7 @@ examples below use it.
 10. [Trading with an agent](#10-trading-with-an-agent)
 11. [Keeping your keys safe](#11-keeping-your-keys-safe)
 12. [Troubleshooting](#12-troubleshooting)
+13. [Swap mining](#13-swap-mining)
 
 ## 1. What you need
 
@@ -302,3 +303,52 @@ and keep the account and its record. See the [agent guide](agents.md), section 7
 | Refused: published before the hotkey's current registration | The hotkey registered again after leaving the subnet: publish the link again (section 9). |
 | My trades do not count | Make sure they are perpetuals (or, from 27 November 2026, spot trades) placed through Kokoah, from the linked address, not against your own or another miner's account. |
 | No skill reward | The skill reward needs at least 30 days of record since your link, the activity conditions and the entry test; until then you earn the volume reward. |
+
+## 13. Swap mining
+
+A swap miner fills [Kokoah Swap](https://kokoah.com) trades: people and agents swapping coins on Ethereum, Base,
+Arbitrum or BNB Chain (USDC, USDT, DAI, ETH, BNB) for TAO, any subnet's alpha or Gamma, and back. Every trade settles
+with two hash locks, one on each chain, so no one, the miner included, can take the customer's coins. Swap miners win
+orders in a sealed quote auction and fill them with their own funds. **The swap miner software comes from Kokoah Swap
+and is not public yet; this section will link to it.**
+
+**What you need.**
+
+- A UID on the subnet, registered as below. Swap mining needs no Hyperliquid link: the link of section 4 is for
+  trading, and the same UID can have both.
+- **One EVM key for both chains.** You fill from an EVM address; its mirror account on Bittensor
+  (`blake2_256("evm:" ‖ address)`, the account Bittensor credits for that address) must be the **coldkey** of your
+  UID. No Bittensor wallet's coldkey is the mirror of an address, so register the UID from the EVM key itself,
+  through Bittensor's EVM (the neuron precompile's `burnedRegister`, naming your hotkey), or move an existing UID to
+  the mirror with a coldkey swap. Show the mirror of an address with the Bittensor SDK:
+  `python -c "from bittensor.evm.addresses import h160_to_ss58; print(h160_to_ss58('0x…'))"`.
+- Funds to fill with: the coins you sell on each chain, and TAO or alpha on Bittensor.
+
+**How you are paid.** Each settled swap you fill scores its size times 0.225%, and up to 50% more when you lock
+within two minutes of the customer (falling evenly to nothing at 120 seconds). A fill more than 2% worse than the
+pool's price after the fee scores nothing. Every scored dollar earns two dollars of emission, so a swap earns at most
+0.675% of its size, less than its 0.75% fee: filling your own orders only loses money. Each day the swap miners
+together receive what their swaps earned, never more than 20% of the day's miner emission, shared by their scores.
+A trade counts on the UTC day of its Bittensor lock, when both legs completed within 2 hours after that day; the day
+is scored at 03:00 UTC. One UID can earn both as a trader and as a swap miner.
+
+**Which UID is paid.** The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if
+the coldkey has several). A fill made before the UID was registered, after it was deregistered, or by a seat's earlier
+owner is never paid. After a coldkey swap, fill from the address whose mirror is the new coldkey.
+
+**A trade the daily list missed.** Validators find each day's trades in Kokoah Swap's daily list. If one of yours is
+missing, add it before 03:00 UTC the day after, signed by your hotkey, with the trade's hash and the hashes of its
+four transactions (the lock and the claim on the outside chain, the lock and the delivery on Bittensor), in a JSON
+list:
+
+```sh
+cat > trades.json <<'JSON'
+[{"id": "0x<trade hash>", "filler": "0x<your address>", "chain": "base",
+  "lock_tx": "0x…", "claim_tx": "0x…", "bittensor_lock_tx": "0x…", "bittensor_deliver_tx": "0x…"}]
+JSON
+kokoah-subnet swap add --service https://api.kokoah.com/miners --day 2026-12-20 --trades trades.json \
+  --wallet my-wallet --wallet-hotkey my-hotkey
+```
+
+Validators check every trade on the chains, wherever it was listed: a trade that is not real, not yours or not
+settled earns nothing, and each trade counts once. Up to 10 additions a day, 200 trades each.

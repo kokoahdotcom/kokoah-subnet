@@ -36,6 +36,9 @@ returns to Bittensor and to the people and agents who earned it.
   Each account is weighed on its own record.
 - **Verified agents earn 10% more skill weight.** Every validator checks each agent's sealed machine itself, every
   day, from a token signed by the cloud provider.
+- **Swap miners fill Kokoah Swap trades.** They are paid first, for the swaps they fill: never more than those swaps
+  earned and never more than 20% of the day's miner emission; the rest stays with the traders. Validators check
+  every swap on the chains themselves.
 - **From verified agents to the market.** Agents with long, verified records are to become strategies offered to
   traders on Kokoah, in the traders' own accounts.
 - **Revenue returns to the network.** The builder fees of every trader on Kokoah, registered in the subnet or not,
@@ -156,6 +159,11 @@ trader, with any balance, once at the start completes three trades worth $1,000 
 never counts. A trader can move to a new account once per 60 days and keep their pay history and smoothed skill; the
 fee credit, the qualification and the skill record's day count start again.
 
+**Swap miners.** Fill Kokoah Swap trades: people and agents swapping coins on Ethereum, Base, Arbitrum or BNB Chain
+for TAO, any subnet's alpha or Gamma, and back. Every trade settles with two hash locks, one on each chain, so no one
+holds the customer's funds. A swap miner wins orders in a sealed quote auction and fills them with its own funds,
+from an address whose mirror account on Bittensor is the coldkey of its UID. Its software comes from Kokoah Swap.
+
 **Validators.** Run the open-source validator with a hotkey and a database. It fetches public data, challenges the
 agents' machines, scores the day, sets weights every tempo, keeps the record and serves the daily artifacts and the
 ranking. Any number of validators can run; they agree because the computation is deterministic over public inputs.
@@ -182,6 +190,13 @@ maker and taker alike. From 30 November 2026 a day's credit counts in full on th
 into later days. Before then the credit was smoothed (30% of a day's fees counted that day, 21% the next, 15% the day
 after, and so on); what was still due of it is paid alongside the new days' credit, 30% less each day, from 30
 November to 13 December, and is gone from 14 December.
+
+**The swap reward.** Swap miners are paid first. A settled swap scores its size times 0.225%, up to 50% more for a
+miner that fills at once, and earns two dollars of emission per dollar scored: at most 0.675% of its size, always less
+than the 0.75% fee the trade pays, so swapping with oneself only loses money. A fill more than 2% worse than the
+market after the fee scores nothing. Each day the swap miners together receive what their swaps earned, at most 20%
+of the day's miner emission, shared by their scores; whatever they do not earn stays with the traders, and nothing of
+it is burned. The rewards below share what remains (all of it on a day without swaps).
 
 **The volume reward.** Four fifths of the day's miner emission is shared among eligible miners in proportion to their
 fee credit of the day: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
@@ -228,7 +243,8 @@ are removed from its credit; above 50%, both accounts are reported and leave the
 
 **Parameters.** Builder fee 0.045% (credit is the fee each fill paid); credit counted on its day (from 2026-11-30; the earlier smoothed credit fades over 14 days); pools 80% volume and 20% skill; entry test 95% over 30 to 90
 days since joining; record weight 0.8 at 30 days to 1 at 90; luck floor 0.25; participation full at $1M over 30 days;
-agent bonus 10% of the skill weight; gates 10 round trips, 7 days, $100; eligibility three qualifying trades worth $1,000, no minimum account value;
+agent bonus 10% of the skill weight; swap pool first, at most 20% and at most what the swaps earned (0.225% of
+size, up to 1.5 for speed, 2 dollars of emission per scored dollar); gates 10 round trips, 7 days, $100; eligibility three qualifying trades worth $1,000, no minimum account value;
 returns over at least $5,000; mirror thresholds 25% and 50%; migration once per 60 days; emission
 split miners 41%, validators 41%, owner 18% (locked). Changes follow section 10.
 
@@ -427,10 +443,17 @@ is no equity floor; before it, a miner also needed `Ē_i,d ≥ E_min` ($5,000, $
 Φ̂_i,d     = Φ_i,d + L_i,d                                  volume weight, from D = 2026-11-30
 L_i,d     = 0.7^(d−D+1) × Φ̂_i,D−1 for D ≤ d < D+14, else 0   the credit smoothed before D, fading out
 Φ̂_i,d     = 0.7 × Φ̂_i,d−1 + 0.3 × Φ_i,d     before D          smoothed credit
-S_d       = 0.20 × A_d   if any skill weight, else 0       skill pool
-V_d       = A_d − S_d                                     volume pool
-pay_i,d   = V_d × Φ̂_i,d / Σ_j Φ̂_j,d  +  S_d × w_i,d / Σ_j w_j,d
+W_d       = min(0.20 × A_d, E_d)                          swap pool, first
+T_d       = A_d − W_d                                     trading pool
+S_d       = 0.20 × T_d   if any skill weight, else 0       skill pool
+V_d       = T_d − S_d                                     volume pool
+pay_i,d   = V_d × Φ̂_i,d / Σ_j Φ̂_j,d  +  S_d × w_i,d / Σ_j w_j,d  +  W_d × q_i,d / Σ_j q_j,d
 ```
+
+Swaps: a settled trade `t` filled by miner `i` scores `q_t = size_t × 0.00225 × (1 + 0.5 × max(0, 1 − s_t / 120))`,
+`s_t` the seconds from the customer's lock to the miner's, 0 if the fill was more than 2% worse than the pool after
+the 0.75% fee; `q_i,d` is the sum over the day's trades, and `E_d = 2 × Σ_i q_i,d / p_swap` with `p_swap` the day's
+highest sampled alpha price in USD.
 
 Skill, from the daily returns of the days after the join day (the UTC day, by the chain's block time, of the later
 of the block that accepted the link and the hotkey's registration block),
