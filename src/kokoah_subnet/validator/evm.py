@@ -137,7 +137,7 @@ class Rpc:
         again later). An endpoint of another chain is not one of the chain's endpoints."""
         errors: list[str] = []
         skipped: list[str] = []
-        nulls = 0
+        nulls = failed = 0
         for url in self.urls:
             try:
                 result = await self._once(url, method, params)
@@ -146,6 +146,7 @@ class Rpc:
                 continue
             except ReadError as exc:
                 errors.append(str(exc))
+                failed += 1
                 continue
             if result is None and confirm_null:
                 nulls += 1
@@ -156,7 +157,14 @@ class Rpc:
             return result
         if nulls and not errors:
             return None
-        raise ReadError("; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint")
+        message = "; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint"
+        if failed == len(self.urls) - len(skipped):  # not one endpoint of the chain answered
+            raise Unreachable(message)
+        raise ReadError(message)
+
+
+class Unreachable(ReadError):
+    """No endpoint of the chain answered at all, after every retry."""
 
 
 class WrongChain(ReadError):

@@ -44,7 +44,7 @@ from kokoah_subnet.mechanism.params import Params
 from kokoah_subnet.mechanism.swap import SwapTrade
 
 from .builder_feed import NotPublished
-from .evm import ReadError, Reverted, Rpc
+from .evm import ReadError, Reverted, Rpc, Unreachable
 
 log = logging.getLogger("kokoah_subnet.validator")
 
@@ -343,6 +343,7 @@ class ChainReader:
         }
         self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s, chain_id=dep.bittensor_chain_id)
         self._cache: dict[tuple[Any, ...], Any] = {}
+        self.down: dict[str, str] = {}  # a chain none of whose endpoints answered: not asked again in this run
 
     async def aclose(self) -> None:
         for r in self.rpcs.values():
@@ -353,10 +354,22 @@ class ChainReader:
             raise ValueError(f"unknown chain {chain}")
         return self.rpcs[chain]
 
+    async def _call(self, chain: str, method: str, params: list[Any], **kw: Any) -> Any:
+        """One read of `chain`, or ReadError at once when the chain was found unreachable earlier in this run (so an
+        outage costs one read's retries, not every entry's)."""
+        rpc = self._rpc(chain)
+        if chain in self.down:
+            raise ReadError(f"{chain} unreachable in this run: {self.down[chain][:200]}")
+        try:
+            return await rpc.call(method, params, **kw)
+        except Unreachable as exc:
+            self.down[chain] = str(exc)
+            raise
+
     async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
         key = ("receipt", chain, tx)
         if key not in self._cache:
-            r = await self._rpc(chain).call("eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
+            r = await self._call(chain, "eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
             if r is None:
                 return None  # not kept: it may still come
             self._cache[key] = r
@@ -367,7 +380,7 @@ class ChainReader:
         key = ("block", chain, tag)
         if isinstance(number, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
-        b = await self._rpc(chain).call("eth_getBlockByNumber", [tag, False], valid=_block_ok)
+        b = await self._call(chain, "eth_getBlockByNumber", [tag, False], valid=_block_ok)
         if not isinstance(b, dict):
             raise ReadError(f"{chain}: no block {number}")
         if isinstance(number, int):
@@ -379,7 +392,7 @@ class ChainReader:
         key = ("call", chain, to, data, tag)
         if isinstance(block, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
-        out = await self._rpc(chain).call("eth_call", [{"to": to, "data": data}, tag])
+        out = await self._call(chain, "eth_call", [{"to": to, "data": data}, tag])
         if not isinstance(out, str):
             raise ReadError(f"{chain}: eth_call to {to} gave no data")
         if isinstance(block, int):
@@ -390,11 +403,10 @@ class ChainReader:
         """The chain's accepted TAO/USD at `block` (USD x 1e9 per TAO) and the block it was fed at; None: never."""
         key = ("tao_usd", block)
         if key not in self._cache:
-            rpc = self._rpc(BITTENSOR)
-            block_hash = await rpc.call("chain_getBlockHash", [block])
+            block_hash = await self._call(BITTENSOR, "chain_getBlockHash", [block])
             if not block_hash:
                 raise ReadError(f"bittensor: no hash for block {block}")
-            raw = await rpc.call("state_getStorage", [TAO_USD_KEY, block_hash])
+            raw = await self._call(BITTENSOR, "state_getStorage", [TAO_USD_KEY, block_hash])
             try:
                 value = bytes.fromhex(str(raw)[2:]) if raw else b""
             except ValueError as exc:
@@ -601,6 +613,23 @@ class MinerSeat:
     hotkey: str
     coldkey: str
     registered_block: int
+
+
+def hotkey_moves(day_end: Sequence[MinerSeat], current: Sequence[MinerSeat]) -> dict[str, str]:
+    """Hotkeys swapped since a day ended: the same UID, coldkey and registration under a new hotkey (old -> new)."""
+    now_at = {x.uid: x for x in current}
+    out: dict[str, str] = {}
+    for seat in day_end:
+        cur = now_at.get(seat.uid)
+        if (
+            cur is not None
+            and cur.hotkey != seat.hotkey
+            and cur.coldkey == seat.coldkey
+            and seat.registered_block
+            and cur.registered_block == seat.registered_block
+        ):
+            out[seat.hotkey] = cur.hotkey
+    return out
 
 
 def seat_for(filler: str, at_block: int, seats: Iterable[MinerSeat]) -> MinerSeat | None:

@@ -17,7 +17,7 @@ from eth_abi.abi import encode
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
 from kokoah_subnet.validator import swap as S
-from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc
+from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc, Unreachable
 from kokoah_subnet.validator.swap_day import SwapInputs, fetch_swap_inputs, score_swap_day
 
 ON = replace(DEFAULT, swap_from="2026-12-01")
@@ -396,7 +396,7 @@ async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
             {"hotkey": "hk-filler", "day": DAY, "trades": rows, "time_ms": T0 * 1000 + 87_000_000, "signature": "0xok"}
         ]
     }
-    cutoff = (T0 + 86_400 + 3 * 3600) * 1000
+    cutoff = int((T0 + 86_400 + ON.swap_scored_after_hours * 3600) * 1000)  # with the next day, 25 h after
     signed = lambda message, signature, hotkey: signature == "0xok" and "kokoah-swap-add-1 day=2026-12-20" in message  # noqa: E731
     mine = {"hk-filler": h160_to_ss58(FILLER)}
     entries, dropped = S.parse_additions(doc, DAY, mine, cutoff, signed)
@@ -407,6 +407,32 @@ async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
     for bad in ({"signature": "0xno"}, {"hotkey": "hk-stranger"}, {"time_ms": cutoff + 1}, {"day": "2026-12-19"}):
         doc_bad = {"additions": [{**doc["additions"][0], **bad}]}
         assert S.parse_additions(doc_bad, DAY, mine, cutoff, signed)[0] == []
+    a_day_later = {"additions": [{**doc["additions"][0], "time_ms": (T0 + 2 * 86_400) * 1000}]}
+    assert len(S.parse_additions(a_day_later, DAY, mine, cutoff, signed)[0]) == 1  # still open the next day
+
+
+async def test_a_miner_whose_hotkey_was_swapped_since_the_swap_day_can_still_add() -> None:
+    from bittensor.keyfiles import Keypair
+
+    fake = Fake()
+    missed = trade(fake)
+    new = Keypair.create_from_uri("//Alice")  # the public dev key: the hotkey the UID moved to
+    rows = [missed.as_dict()]
+    time_ms = (T0 + 86_400 + 3600) * 1000
+    signature = "0x" + bytes(new.sign(S.addition_message(DAY, new.ss58_address, rows, time_ms).encode())).hex()
+    doc = {
+        "additions": [
+            {"hotkey": new.ss58_address, "day": DAY, "trades": rows, "time_ms": time_ms, "signature": signature}
+        ]
+    }
+    inputs = SwapInputs(dep=DEP, additions_doc=doc)
+    seat = SEATS[0]
+    now = [S.MinerSeat(seat.uid, new.ss58_address, seat.coldkey, seat.registered_block)]
+    kept = await score_swap_day(inputs, DAY, SEATS, ON, reader=fake, current=now)
+    assert kept.scores.get(seat.hotkey, 0) > 0  # paid to the day's seat, which the validator then moves to `new`
+    reused = [S.MinerSeat(seat.uid, new.ss58_address, seat.coldkey, seat.registered_block + 1)]  # a new registration
+    dropped = await score_swap_day(SwapInputs(dep=DEP, additions_doc=doc), DAY, SEATS, ON, reader=fake, current=reused)
+    assert dropped.scores == {}
 
 
 async def test_wash_trades_score_but_always_lose_money() -> None:
@@ -663,6 +689,25 @@ async def test_an_evm_failure_is_an_answer_and_a_wrong_chain_is_not_used() -> No
     # a malformed answer is asked of the next endpoint
     rpc, _ = _rpc_with({a: {"eth_getBlockByNumber": {"number": "0x1"}}, b: {"eth_getBlockByNumber": {"ok": 1}}})
     assert await rpc.call("eth_getBlockByNumber", ["0x1", False], valid=lambda r: "ok" in r) == {"ok": 1}
+
+
+async def test_a_chain_none_of_whose_endpoints_answers_is_not_asked_again_in_the_run() -> None:
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        for r in reader.rpcs.values():
+            r.attempts, r.backoff_s = 1, 0
+        with pytest.raises(Unreachable):
+            await reader.receipt("base", h(1))
+        first = len(asked)
+        with pytest.raises(ReadError, match="unreachable in this run"):
+            await reader.receipt("base", h(2))
+        assert len(asked) == first  # no new reads of that chain
 
 
 async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:

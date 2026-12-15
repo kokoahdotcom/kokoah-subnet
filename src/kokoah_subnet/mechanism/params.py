@@ -170,8 +170,8 @@ class Params:
         if self.swap_most_per_usd >= self.swap_fee_bps / 1e4:
             # a trade could earn as much emission as the fee it pays: a filler trading with itself would profit
             raise ValueError("a swap's most emission must stay below its fee")
-        if not 0 <= self.swap_settle_hours < 24:
-            raise ValueError("swap_settle_hours must be in [0, 24)")
+        if not 0 <= self.swap_settle_hours <= self.swap_scored_after_hours - 2:
+            raise ValueError("swap_settle_hours must leave 2 h for the legs to be final before the swap day is scored")
 
     @property
     def builder_fee_bps(self) -> float:

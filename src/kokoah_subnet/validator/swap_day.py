@@ -33,6 +33,7 @@ from .swap import (
     check_day,
     deployment_for,
     fetch_json,
+    hotkey_moves,
     parse_additions,
     parse_list,
 )
@@ -95,9 +96,11 @@ async def score_swap_day(
     params: Params,
     reader: Reader | None = None,
     http: httpx.AsyncClient | None = None,
+    current: Sequence[MinerSeat] = (),
 ) -> SwapResult:
     """Every entry checked, the scores by hotkey, and the swap day's section. `seats`: the subnet's UIDs at the swap
-    day's last block, or how to read them (from the validator's own node, read only when the day has entries)."""
+    day's last block, or how to read them (from the validator's own node, read only when the day has entries).
+    `current`: the UIDs now, so a miner whose hotkey was swapped since can still sign additions with its new one."""
     entries = list(inputs.entries)
     notes, errors = list(inputs.notes), list(inputs.errors)
     if inputs.dep is None:
@@ -111,6 +114,8 @@ async def score_swap_day(
             cutoff_ms = int((day_end_s(day) + params.swap_scored_after_hours * 3600) * 1000)
             try:
                 registered = {s.hotkey: s.coldkey for s in seats}
+                moved = hotkey_moves(seats, current)
+                registered.update({new: registered[old] for old, new in moved.items()})
                 added, dropped = parse_additions(inputs.additions_doc, day, registered, cutoff_ms)
                 entries.extend(added)
                 notes.extend(dropped)
