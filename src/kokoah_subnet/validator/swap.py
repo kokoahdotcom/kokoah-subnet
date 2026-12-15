@@ -29,7 +29,7 @@ import json
 import logging
 import re
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -356,16 +356,9 @@ class ChainReader:
     async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
         key = ("receipt", chain, tx)
         if key not in self._cache:
-            r = await self._rpc(chain).call("eth_getTransactionReceipt", [tx], confirm_null=True)
+            r = await self._rpc(chain).call("eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
             if r is None:
                 return None  # not kept: it may still come
-            logs = r.get("logs") if isinstance(r, dict) else None
-            if (
-                not isinstance(logs, list)
-                or not all(k in r for k in ("status", "blockNumber", "blockHash"))
-                or not all(isinstance(lg, dict) and isinstance(lg.get("topics"), list) and "data" in lg for lg in logs)
-            ):
-                raise ReadError(f"{chain}: a malformed receipt for {tx}")
             self._cache[key] = r
         return self._cache[key]  # type: ignore[no-any-return]
 
@@ -374,8 +367,8 @@ class ChainReader:
         key = ("block", chain, tag)
         if isinstance(number, int) and key in self._cache:
             return self._cache[key]  # type: ignore[no-any-return]
-        b = await self._rpc(chain).call("eth_getBlockByNumber", [tag, False])
-        if not isinstance(b, dict) or not all(k in b for k in ("number", "timestamp", "hash", "transactions")):
+        b = await self._rpc(chain).call("eth_getBlockByNumber", [tag, False], valid=_block_ok)
+        if not isinstance(b, dict):
             raise ReadError(f"{chain}: no block {number}")
         if isinstance(number, int):
             self._cache[key] = b
@@ -412,6 +405,19 @@ class ChainReader:
                 accepted, _feed, fed_at = struct.unpack("<QQQ", value[:24])
                 self._cache[key] = (accepted, fed_at) if accepted else None
         return self._cache[key]  # type: ignore[no-any-return]
+
+
+def _receipt_ok(r: Any) -> bool:
+    logs = r.get("logs") if isinstance(r, dict) else None
+    return (
+        isinstance(logs, list)
+        and all(k in r for k in ("status", "blockNumber", "blockHash"))
+        and all(isinstance(lg, dict) and isinstance(lg.get("topics"), list) and "data" in lg for lg in logs)
+    )
+
+
+def _block_ok(b: Any) -> bool:
+    return isinstance(b, dict) and all(k in b for k in ("number", "timestamp", "hash", "transactions"))
 
 
 def _int(value: Any) -> int:
@@ -464,12 +470,18 @@ async def _final_leg(reader: Reader, chain: str, tx: str, what: str, finalized: 
 
 
 async def bittensor_block_at(reader: Reader, ts: int, near: int, near_ts: int) -> int:
-    """The last Bittensor block stamped at or before `ts`, from a known block `near`: bracketed with a first guess at
-    12 s a block, widened by doubling, then halved (block times only grow, so every validator finds the same)."""
+    """The last Bittensor block stamped at or before `ts`, read over the deployment's Bittensor EVM endpoints."""
 
     async def stamp(n: int) -> int:
         return _int((await reader.block(BITTENSOR, n))["timestamp"])
 
+    return await block_at(stamp, ts, near, near_ts)
+
+
+async def block_at(stamp: Callable[[int], Awaitable[int]], ts: int, near: int, near_ts: int) -> int:
+    """The last block stamped at or before `ts` (`stamp`: a block's time in seconds), from a known block `near`:
+    bracketed with a first guess at 12 s a block, widened by doubling, then halved (block times only grow, so every
+    validator finds the same)."""
     if near_ts <= ts:
         lo, step = near, 1
         hi = near + step
@@ -477,7 +489,7 @@ async def bittensor_block_at(reader: Reader, ts: int, near: int, near_ts: int) -
             lo, step = hi, step * 2
             hi = near + step
             if step > 1 << 24:
-                raise ReadError(f"bittensor: no block found for time {ts}")
+                raise ReadError(f"no block found for time {ts}")
     else:
         hi, step = near, max(1, (near_ts - ts) // 12)
         lo = max(1, near - step)
@@ -485,7 +497,7 @@ async def bittensor_block_at(reader: Reader, ts: int, near: int, near_ts: int) -
             hi, step = lo, step * 2
             lo = max(1, near - step)
         if await stamp(lo) > ts:
-            raise ReadError(f"bittensor: no block at or before time {ts}")
+            raise ReadError(f"no block at or before time {ts}")
     while hi - lo > 1:  # stamp(lo) <= ts < stamp(hi)
         mid = (lo + hi) // 2
         if await stamp(mid) <= ts:
@@ -661,7 +673,7 @@ class Checker:
         lg = locks[0]
         out_id = str(lg["topics"][1]).lower()
         payer, payee = _topic_addr(lg["topics"][2]), _topic_addr(lg["topics"][3])
-        token_addr, amount, _deadline, _ = decode(["address", "uint128", "uint64", "bytes32"], _data(lg))
+        token_addr, amount, out_deadline, _ = decode(["address", "uint128", "uint64", "bytes32"], _data(lg))
         claims = [c for c in _events(claim_r, chain.escrow, ESCROW_CLAIMED) if str(c["topics"][1]).lower() == out_id]
         if len(claims) != 1:
             raise Unscored("the claim is not of the outside lock (refunded or open)")
@@ -676,7 +688,9 @@ class Checker:
             raise Unscored("the Bittensor lock is not one HashPayIn lock under the trade's hash")
         bt_id = str(bt_locks[0]["topics"][1]).lower()
         locker = _topic_addr(bt_locks[0]["topics"][2])
-        kind_n, netuid, _, bt_amount, _ = decode(["uint8", "uint16", "bytes32", "uint64", "uint64"], _data(bt_locks[0]))
+        kind_n, netuid, _, bt_amount, bt_deadline = decode(
+            ["uint8", "uint16", "bytes32", "uint64", "uint64"], _data(bt_locks[0])
+        )
         kind = PAYIN_KINDS.get(int(kind_n))
         delivered = [d for d in _events(dl_r, self.dep.pay_in, PAYIN_DELIVERED) if str(d["topics"][1]).lower() == bt_id]
         if kind is None or len(delivered) != 1:
@@ -701,10 +715,15 @@ class Checker:
         pay_in = payee == locker
         cash_out = kind in ("alpha", "tao") and (await self.bt_lock_keys(bt_id))[0] == h160_to_ss58(payer)
         if pay_in and cash_out:
-            # the same second counts as a pay-in: a fast filler's Bittensor lock can land in the block stamped with
-            # the customer's second, but a cash-out filler only sees the customer's lock after its block is out. The
-            # entry never picks the role, so a listed customer cannot claim the fill
-            pay_in, cash_out = lock.ts <= bt.ts, lock.ts > bt.ts
+            if lock.ts != bt.ts:
+                pay_in = lock.ts < bt.ts
+            elif out_deadline != bt_deadline:
+                # in the same second, the filler's lock is the one that runs longer: a filler always locks until
+                # after the customer's deadline (the customer checks it), and sets that after seeing the customer's
+                pay_in = bt_deadline > out_deadline
+            else:
+                raise Unscored("the two locks fit both roles in the same second: who filled is unknown")
+            cash_out = not pay_in
         if not pay_in and not cash_out:
             raise Unscored("the two locks do not pay each other")
         filler = payee if pay_in else payer

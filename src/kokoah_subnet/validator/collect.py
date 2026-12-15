@@ -80,8 +80,8 @@ from .hyperliquid import (
 from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
-from .swap import MinerSeat
-from .swap_day import fetch_swap_inputs, score_swap_day
+from .swap import MinerSeat, block_at
+from .swap_day import day_end_s, fetch_swap_inputs, score_swap_day
 
 log = logging.getLogger("kokoah_subnet.validator")
 BLOCK_SECONDS = 12
@@ -154,6 +154,26 @@ async def block_day(client: Any, store: Store, block: int) -> str:
         raise RuntimeError(f"no timestamp for block {block}")
     found = stamp.astimezone(UTC).strftime("%Y-%m-%d")
     store.set_meta(key, found)
+    return found
+
+
+async def day_end_block(client: Any, store: Store, day: str, head: int) -> int:
+    """The day's last block (the last stamped before midnight UTC) from the validator's own node and the blocks' own
+    timestamps, the same for every validator; kept once found."""
+    key = f"day_end_block:{day}"
+    known = store.get_meta(key)
+    if known:
+        return int(known)
+
+    async def stamp(block: int) -> int:
+        info = await client.block_info(block)
+        at = getattr(info, "timestamp", None)
+        if not isinstance(at, datetime):
+            raise RuntimeError(f"no timestamp for block {block}")
+        return int(at.timestamp())
+
+    found = await block_at(stamp, int(day_end_s(day)) - 1, head, await stamp(head))
+    store.set_meta(key, str(found))
     return found
 
 
@@ -558,11 +578,33 @@ async def collect_and_score(
         elif not swap_in.past_deadline:
             raise NotPublished(f"{day}'s swap pool waits for the day's own price samples and TAO candles")
 
-        async def seats_at(block: int) -> list[MinerSeat]:
-            at = await snapshot(client, cfg.netuid, block)
-            return [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
+        day_end_seats: list[MinerSeat] = []
 
-        swap_result = await score_swap_day(swap_in, day, seats_at, params, swap_reader, swap_http)
+        async def seats_at_day_end() -> list[MinerSeat]:
+            at = await snapshot(client, cfg.netuid, await day_end_block(client, store, day, snap.block))
+            day_end_seats[:] = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
+            return day_end_seats
+
+        swap_result = await score_swap_day(swap_in, day, seats_at_day_end, params, swap_reader, swap_http)
+        # a hotkey swapped since the day ended (the same UID, coldkey and registration under a new hotkey) keeps the
+        # day's swap pay: it is paid to the hotkey the weights go to
+        now_at = {x.uid: x for x in snap.neurons}
+        for seat in day_end_seats:
+            cur = now_at.get(seat.uid)
+            if (
+                seat.hotkey in swap_result.scores
+                and cur is not None
+                and cur.hotkey != seat.hotkey
+                and cur.coldkey == seat.coldkey
+                and seat.registered_block
+                and (cur.block_at_registration or 0) == seat.registered_block
+            ):
+                swap_result.scores[cur.hotkey] = swap_result.scores.get(cur.hotkey, 0.0) + swap_result.scores.pop(
+                    seat.hotkey
+                )
+                swap_result.record.setdefault("notes", []).append(
+                    f"uid {seat.uid}: the day's swap pay goes to its new hotkey {cur.hotkey} (hotkey swap)"
+                )
         if swap_price_usd <= 0:
             swap_result.errors.append("no price samples or TAO candles of the day: the swap pool pays nothing")
         for message in swap_result.errors:

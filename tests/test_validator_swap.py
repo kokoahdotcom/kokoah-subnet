@@ -118,8 +118,10 @@ def receipt(block: int, logs: list[dict[str, Any]], status: int = 1) -> dict[str
     return {"status": hex(status), "blockNumber": hex(block), "logs": logs}
 
 
-def escrow_locked(lock_id: str, payer: str, payee: str, token: str, amount: int, hashlock: str) -> dict[str, Any]:
-    data = encode(["address", "uint128", "uint64", "bytes32"], [token, amount, T0 + 9999, bytes.fromhex(hashlock[2:])])
+def escrow_locked(
+    lock_id: str, payer: str, payee: str, token: str, amount: int, hashlock: str, deadline: int = T0 + 9999
+) -> dict[str, Any]:
+    data = encode(["address", "uint128", "uint64", "bytes32"], [token, amount, deadline, bytes.fromhex(hashlock[2:])])
     return {"address": ESCROW, "topics": [S.ESCROW_LOCKED, lock_id, pad(payer), pad(payee)], "data": "0x" + data.hex()}
 
 
@@ -128,10 +130,12 @@ def escrow_claimed(lock_id: str, payee: str, amount: int, fee: int) -> dict[str,
     return {"address": ESCROW, "topics": [S.ESCROW_CLAIMED, lock_id, pad(payee)], "data": "0x" + data.hex()}
 
 
-def payin_locked(lock_id: str, locker: str, kind: int, netuid: int, hashlock: str, amount: int) -> dict[str, Any]:
+def payin_locked(
+    lock_id: str, locker: str, kind: int, netuid: int, hashlock: str, amount: int, deadline: int = T0 + 9999
+) -> dict[str, Any]:
     data = encode(
         ["uint8", "uint16", "bytes32", "uint64", "uint64"],
-        [kind, netuid, bytes.fromhex(hashlock[2:]), amount, T0 + 9999],
+        [kind, netuid, bytes.fromhex(hashlock[2:]), amount, deadline],
     )
     return {"address": PAY_IN, "topics": [S.PAYIN_LOCKED, lock_id, pad(locker)], "data": "0x" + data.hex()}
 
@@ -161,6 +165,7 @@ def trade(
     fee_bps: int = 75,
     worse: float = 0.0,  # how much less than the pool the customer got
     plain: bool = False,  # a Gamma lock delivered as plain TAO or alpha
+    longer: int = 300,  # how much longer the filler's lock runs than the customer's
 ) -> S.Entry:
     k = next(_n)
     hashlock, out_id, bt_id = h(10_000 + k), h(20_000 + k), h(30_000 + k)
@@ -170,15 +175,19 @@ def trade(
     if kind == "pay_in":
         out_ts, bt_lock_ts = T0 + at, T0 + at + delay
         payer, payee, locker = customer, filler, filler
+        out_deadline, bt_deadline = T0 + 9999, T0 + 9999 + longer
     else:
         bt_lock_ts, out_ts = T0 + at, T0 + at + delay
         payer, payee, locker = filler, customer, customer
+        bt_deadline, out_deadline = T0 + 9999, T0 + 9999 + longer
     out_block = 50_000 + k
     fake.blocks["base"][out_block] = out_ts
     fake.blocks["base"][out_block + 1] = max(out_ts, bt_lock_ts) + settle
     bt_block = BT0 + (bt_lock_ts - T0) // 12
     bt_done = bt_block + (settle + 23) // 12 + 1
-    fake.receipts[("base", txs[0])] = receipt(out_block, [escrow_locked(out_id, payer, payee, token, amount, hashlock)])
+    fake.receipts[("base", txs[0])] = receipt(
+        out_block, [escrow_locked(out_id, payer, payee, token, amount, hashlock, out_deadline)]
+    )
     fake.receipts[("base", txs[1])] = receipt(out_block + 1, [escrow_claimed(out_id, payee, amount, fee)])
     netuid = 39
     if kind == "pay_in":
@@ -186,7 +195,7 @@ def trade(
         ref_block = BT0 + (out_ts - T0) // 12
         if out == 4 or (out == 1 and plain):
             pool_out, bt_amount = net_rao, net_rao
-        elif out in (1, 2):  # Gamma minted with the TAO
+        elif out in (1, 2) and not plain:  # Gamma minted with the TAO
             pool_out, bt_amount = net_rao * 3, net_rao * 3
             sim = S.calldata("simMintGamma(uint16,uint64)", ["uint16", "uint64"], [netuid, net_rao])
             minted = "0x" + encode(["uint64", "uint64", "uint64"], [1, 2, pool_out]).hex()
@@ -204,13 +213,26 @@ def trade(
         got = bt_amount
     # the Bittensor lock's keys: its recipient is the customer (pay-in) or the filler (cash-out)
     recipient = bytes.fromhex(ss58_to_pubkey(h160_to_ss58(customer if kind == "pay_in" else filler))[2:])
-    fields = [out, 3, netuid, locker, T0 + 9999, bt_amount, 0, 0, 0, bytes.fromhex(hashlock[2:]), recipient, b"\0" * 32]
+    fields = [
+        out,
+        3,
+        netuid,
+        locker,
+        bt_deadline,
+        bt_amount,
+        0,
+        0,
+        0,
+        bytes.fromhex(hashlock[2:]),
+        recipient,
+        b"\0" * 32,
+    ]
     lock_call = S.calldata("locks(bytes32)", ["bytes32"], [bytes.fromhex(bt_id[2:])])
     fake.calls[(S.BITTENSOR, PAY_IN, lock_call, "latest")] = (
         "0x" + encode(list(S.LOCK_STRUCT), [*fields, b"\3" * 32, 1]).hex()
     )
     fake.receipts[(S.BITTENSOR, txs[2])] = receipt(
-        bt_block, [payin_locked(bt_id, locker, out, netuid, hashlock, bt_amount)]
+        bt_block, [payin_locked(bt_id, locker, out, netuid, hashlock, bt_amount, bt_deadline)]
     )
     fake.receipts[(S.BITTENSOR, txs[3])] = receipt(bt_done, [payin_delivered(bt_id, got, plain)])
     return S.Entry(hashlock, filler, "base", txs[0], txs[1], txs[2], txs[3])
@@ -317,8 +339,22 @@ async def test_the_customer_must_lock_first() -> None:
     fake = Fake()
     c = await check(fake, trade(fake, delay=-30))
     assert c.trade.reason == "the filler is not the one paid in this trade" and trade_score(c.trade, ON) == 0.0
-    tie = await check(fake, trade(fake, delay=0))  # the same second on both chains: a pay-in
-    assert tie.trade.reason is None and tie.trade.kind == "pay_in"
+
+
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_a_same_second_trade_goes_to_the_lock_that_runs_longer(kind: str) -> None:
+    """One address on both sides fits both roles; in the same second the filler's lock is the one with the later
+    deadline (a filler always locks until after the customer's), so the customer cannot claim the fill."""
+    fake = Fake()
+    tie = trade(fake, kind=kind, delay=0)
+    filled = await check(fake, tie)
+    assert filled.trade.reason is None and filled.trade.kind == kind and filled.trade.seconds == 0
+    claimed = await check(
+        fake, replace(tie, filler=CUSTOMER), [*SEATS, S.MinerSeat(9, "hk-c", h160_to_ss58(CUSTOMER), 1)]
+    )
+    assert claimed.trade.reason == "the filler is not the one paid in this trade"
+    unknown = await check(fake, trade(fake, kind=kind, delay=0, longer=0))
+    assert unknown.trade.reason == "the two locks fit both roles in the same second: who filled is unknown"
 
 
 async def test_a_deregistered_or_reused_seat_is_never_paid() -> None:
@@ -500,9 +536,11 @@ async def test_gamma_locks_are_measured_against_minting() -> None:
     fake = Fake()
     minted = await check(fake, trade(fake, out=1))
     plain = await check(fake, trade(fake, out=1, plain=True))
+    plain_alpha = await check(fake, trade(fake, out=2, plain=True))  # alpha-to-Gamma delivered as alpha: the pool
     short = await check(fake, trade(fake, out=2, worse=0.05))
     assert minted.trade.reason is None and minted.detail["improvement"] == pytest.approx(0.0)
     assert plain.trade.reason is None and short.trade.reason is None
+    assert plain_alpha.trade.reason is None and plain_alpha.detail["improvement"] == pytest.approx(0.0)
     assert trade_score(short.trade, ON) == 0.0  # 5% less Gamma than minting gives
 
 
@@ -531,19 +569,31 @@ async def test_an_unreadable_addition_scores_nothing_at_once() -> None:
     assert len(errors) == 1
 
 
-async def test_the_seats_are_the_subnets_at_the_days_last_block() -> None:
+async def test_the_seats_are_read_once_and_only_for_a_day_with_entries() -> None:
     fake = Fake()
-    e = trade(fake)
     asked: list[int] = []
 
-    async def seats_at(block: int) -> list[S.MinerSeat]:
-        asked.append(block)
+    async def seats_at_day_end() -> list[S.MinerSeat]:
+        asked.append(1)
         return SEATS
 
-    inputs = SwapInputs(dep=DEP, past_deadline=False, entries=[e])
-    result = await score_swap_day(inputs, DAY, seats_at, ON, reader=fake)
-    assert asked == [BT0 + 86_400 // 12 - 1]  # the last block stamped before midnight
-    assert set(result.scores) == {"hk-filler"} and result.scores["hk-filler"] > 0
+    empty = await score_swap_day(SwapInputs(dep=DEP, past_deadline=False), DAY, seats_at_day_end, ON, reader=fake)
+    assert empty.scores == {} and not asked
+    inputs = SwapInputs(dep=DEP, past_deadline=False, entries=[trade(fake)])
+    result = await score_swap_day(inputs, DAY, seats_at_day_end, ON, reader=fake)
+    assert asked == [1] and set(result.scores) == {"hk-filler"} and result.scores["hk-filler"] > 0
+
+
+async def test_an_unreachable_bittensor_endpoint_never_holds_the_day_past_the_deadline() -> None:
+    fake = Fake()
+    entries = [trade(fake)]
+    fake.down.add(S.BITTENSOR)
+    with pytest.raises(ReadError):  # before the deadline the day waits
+        await score_swap_day(SwapInputs(dep=DEP, past_deadline=False, entries=entries), DAY, SEATS, ON, reader=fake)
+    late = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True, entries=entries), DAY, SEATS, ON, reader=fake)
+    assert late.scores == {} and len(late.errors) == 1
+    nothing = await score_swap_day(SwapInputs(dep=DEP, past_deadline=True), DAY, SEATS, ON, reader=fake)
+    assert nothing.scores == {} and not nothing.errors
 
 
 def _rpc_with(answers: dict[str, Any], chain_id: int | None = None) -> tuple[Rpc, list[str]]:
@@ -588,6 +638,14 @@ async def test_an_evm_failure_is_an_answer_and_a_wrong_chain_is_not_used() -> No
     )
     assert await rpc.call("eth_call", [{}, "latest"]) == "0x02"
     assert f"{a} eth_call" not in asked  # the endpoint of another chain is never asked
+    # an endpoint of another chain is not one of the chain's: the right chain's nothing is still a fact
+    rpc, _ = _rpc_with(
+        {a: {"eth_chainId": "0x1"}, b: {"eth_chainId": "0x2105", "eth_getTransactionReceipt": None}}, 8453
+    )
+    assert await rpc.call("eth_getTransactionReceipt", [h(1)], confirm_null=True) is None
+    # a malformed answer is asked of the next endpoint
+    rpc, _ = _rpc_with({a: {"eth_getBlockByNumber": {"number": "0x1"}}, b: {"eth_getBlockByNumber": {"ok": 1}}})
+    assert await rpc.call("eth_getBlockByNumber", ["0x1", False], valid=lambda r: "ok" in r) == {"ok": 1}
 
 
 async def test_the_chains_tao_price_is_decoded_from_its_storage() -> None:

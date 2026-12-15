@@ -4,7 +4,8 @@ Free public endpoints only: each chain's own endpoint first, then community ones
 endpoint and retried with a growing pause on limits, timeouts and server errors; another endpoint is tried when one
 keeps failing. A lookup that every endpoint answers with nothing (an unknown transaction) is an answer, not a
 failure: one endpoint's nothing is checked against every other, and is taken only when all of them say so, so a
-lagging or failing endpoint cannot hide a transaction. Each endpoint's chain id is checked once before it is used.
+lagging or failing endpoint cannot hide a transaction. Each endpoint's chain id is checked once before it is used,
+and an endpoint of another chain is skipped (logged), never counted.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import asyncio
 import itertools
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
@@ -51,6 +52,7 @@ class Rpc:
         self.timeout_s = timeout_s
         self.chain_id = chain_id
         self._chain_ok: set[str] = set()
+        self._chain_wrong: dict[str, str] = {}
         self._last: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
@@ -73,16 +75,20 @@ class Rpc:
             self._last[url] = time.monotonic()
 
     async def _once(self, url: str, method: str, params: list[Any]) -> Any:
-        """The result from one endpoint, retried on limits and transient failures; ReadError when it gives up, or
-        when the endpoint serves another chain than the configured one."""
+        """The result from one endpoint, retried on limits and transient failures; ReadError when it gives up, and
+        WrongChain when the endpoint serves another chain than the configured one (it is then never asked again)."""
         if self.chain_id is not None and url not in self._chain_ok:
+            if url in self._chain_wrong:
+                raise WrongChain(self._chain_wrong[url])
             served = await self._raw(url, "eth_chainId", [])
             try:
                 ok = isinstance(served, str) and int(served, 16) == self.chain_id
             except ValueError:
                 ok = False
             if not ok:
-                raise ReadError(f"{self.name} {url}: serves chain {served}, not {self.chain_id}")
+                self._chain_wrong[url] = f"{self.name} {url}: serves chain {served}, not {self.chain_id}"
+                log.warning("%s: skipped", self._chain_wrong[url])
+                raise WrongChain(self._chain_wrong[url])
             self._chain_ok.add(url)
         return await self._raw(url, method, params)
 
@@ -122,25 +128,39 @@ class Rpc:
             return body.get("result")
         raise ReadError(f"{self.name} {url}: {method} failed: {last}")
 
-    async def call(self, method: str, params: list[Any], confirm_null: bool = False) -> Any:
-        """The first endpoint's answer, the next endpoint when one gives up. With `confirm_null`, a null answer is
-        asked of every other endpoint too, and is returned only when every endpoint answered null: a null beside an
-        endpoint that failed is a ReadError (tried again later)."""
+    async def call(
+        self, method: str, params: list[Any], confirm_null: bool = False, valid: Callable[[Any], bool] | None = None
+    ) -> Any:
+        """The first endpoint's answer, the next endpoint when one gives up or (with `valid`) gives a malformed
+        answer. With `confirm_null`, a null answer is asked of every other endpoint too, and is returned only when
+        every endpoint of the right chain answered null: a null beside an endpoint that failed is a ReadError (tried
+        again later). An endpoint of another chain is not one of the chain's endpoints."""
         errors: list[str] = []
+        skipped: list[str] = []
         nulls = 0
         for url in self.urls:
             try:
                 result = await self._once(url, method, params)
+            except WrongChain as exc:
+                skipped.append(str(exc))
+                continue
             except ReadError as exc:
                 errors.append(str(exc))
                 continue
             if result is None and confirm_null:
                 nulls += 1
                 continue
+            if valid is not None and not valid(result):
+                errors.append(f"{self.name} {url}: a malformed answer to {method}")
+                continue
             return result
         if nulls and not errors:
             return None
-        raise ReadError("; ".join(errors)[-600:] or f"{self.name}: no endpoint")
+        raise ReadError("; ".join(errors + skipped)[-600:] or f"{self.name}: no endpoint")
+
+
+class WrongChain(ReadError):
+    """The endpoint serves another chain than the configured one."""
 
 
 class Reverted(RuntimeError):

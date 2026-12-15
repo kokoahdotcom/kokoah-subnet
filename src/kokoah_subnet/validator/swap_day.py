@@ -4,8 +4,8 @@ fetched once the day closes, then every entry checked on chain (`swap.py`).
 The list is waited for until `swap_list_deadline_hours` after the day ends, like the builder file: before then a
 missing list, an unreachable service or an unreadable chain leaves the day for a later attempt; after it, the day is
 scored with what could be read, and each gap is recorded as an error. Who is paid comes from the subnet as it was
-at the day's last block, so every validator finds the same seats whenever it scores. Nothing here runs while the
-track is off.
+at the day's last block, read from the validator's own node, so every validator finds the same seats whenever it
+scores. Nothing here runs while the track is off.
 """
 
 from __future__ import annotations
@@ -24,14 +24,12 @@ from kokoah_subnet.mechanism.swap import swap_scores, trade_score
 from .builder_feed import NotPublished
 from .evm import ReadError
 from .swap import (
-    BITTENSOR,
     ChainReader,
     Checker,
     Entry,
     MinerSeat,
     Reader,
     SwapDeployment,
-    bittensor_block_at,
     check_day,
     deployment_for,
     fetch_json,
@@ -101,36 +99,29 @@ async def fetch_swap_inputs(
     return out
 
 
-SeatsAt = Callable[[int], Awaitable[Sequence[MinerSeat]]]
-
-
-async def day_end_block(reader: Reader, day: str) -> int:
-    """The day's last Bittensor block (the last stamped before midnight UTC), found from the final head."""
-    head = await reader.block(BITTENSOR, "finalized")
-    number, ts = int(str(head["number"]), 16), int(str(head["timestamp"]), 16)
-    return await bittensor_block_at(reader, int(day_end_s(day)) - 1, number, ts)
+DayEndSeats = Callable[[], Awaitable[Sequence[MinerSeat]]]
 
 
 async def score_swap_day(
     inputs: SwapInputs,
     day: str,
-    seats: Sequence[MinerSeat] | SeatsAt,
+    seats: Sequence[MinerSeat] | DayEndSeats,
     params: Params,
     reader: Reader | None = None,
     http: httpx.AsyncClient | None = None,
 ) -> SwapResult:
-    """Every entry checked, the scores by hotkey, and the day's swap section. `seats`: the subnet's UIDs, or how to
-    read them at a block (then read at the day's last block). Raises ReadError (before the deadline) when a chain
-    could not be read."""
+    """Every entry checked, the scores by hotkey, and the day's swap section. `seats`: the subnet's UIDs at the day's
+    last block, or how to read them (from the validator's own node, read only when the day has entries). Raises
+    ReadError (before the deadline) when a chain could not be read."""
     entries = list(inputs.entries)
     notes, errors = list(inputs.notes), list(inputs.errors)
     if inputs.dep is None:
         return SwapResult({}, {"deployed": False, "notes": notes}, errors)
+    if callable(seats):
+        seats = list(await seats()) if entries or inputs.additions_doc is not None else []
     own = reader is None
     chain_reader: Reader = reader if reader is not None else ChainReader(inputs.dep, http)
     try:
-        if callable(seats):
-            seats = list(await seats(await day_end_block(chain_reader, day)))
         if inputs.additions_doc is not None:
             cutoff_ms = int((day_end_s(day) + params.swap_score_after_hours * 3600) * 1000)
             try:
