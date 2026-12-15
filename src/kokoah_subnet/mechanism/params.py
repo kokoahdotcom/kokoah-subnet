@@ -97,6 +97,24 @@ class Params:
     recorded_proof_from: str = "2026-12-03"
     score_after_hours: float = 1.0
     max_linked_accounts: int = 25  # linked accounts per address whose trades are read to name counterparties
+    # the swap track (section 17): swap miners fill Kokoah Swap trades and are paid from the day's miner pool first,
+    # up to what their scored trades earned and never more than `swap_share_max` of it; the rest is the trading pool,
+    # split exactly as before. Off while `swap_from` is empty: the pools are then the trading pools alone
+    swap_from: str = ""  # the first UTC day the swap track counts; every validator switches on that day
+    swap_share_max: float = 0.20  # a ceiling on the swap pool, not a target
+    swap_reward_rate: float = 0.00225  # a settled trade's score per USD of its size
+    swap_speed_bonus: float = 0.5  # up to +50% for a filler that locks at once
+    swap_speed_window_s: float = 120.0  # the bonus falls evenly to nothing over this many seconds
+    swap_max_spread_bps: float = 200.0  # a fill this much worse than the pool after the fee scores nothing
+    swap_score_cash_outs: bool = True  # sales of TAO or alpha score like purchases
+    swap_emission_per_scored_usd: float = 2.0  # the emission, in USD, a scored USD earns
+    swap_fee_bps: int = 75  # Kokoah Swap's fee: a trade that paid less scores nothing
+    # a trade counts on the UTC day of its Bittensor lock, only when every leg completed within this many hours after
+    # that day ends; the day is scored `swap_score_after_hours` after it ends, and waits for Kokoah Swap's list of the
+    # day's trades until `swap_list_deadline_hours`
+    swap_settle_hours: float = 2.0
+    swap_score_after_hours: float = 3.0
+    swap_list_deadline_hours: float = 9.0
     # exclusions (section 3)
     mark_clip: float = 0.005
     mirror_window_s: float = 60.0
@@ -147,6 +165,15 @@ class Params:
             raise ValueError("file_quiet_hours must be in (0, file_deadline_hours]")
         if not 0 <= self.score_after_hours < self.file_deadline_hours:
             raise ValueError("score_after_hours must be in [0, file_deadline_hours)")
+        if not 0 <= self.swap_share_max < 1 or min(self.swap_reward_rate, self.swap_emission_per_scored_usd) < 0:
+            raise ValueError("swap_share_max must be in [0, 1) and the swap rates non-negative")
+        if self.swap_speed_bonus < 0 or self.swap_speed_window_s <= 0 or self.swap_max_spread_bps < 0:
+            raise ValueError("the swap speed bonus and spread must be non-negative, the speed window positive")
+        if self.swap_most_per_usd >= self.swap_fee_bps / 1e4:
+            # a trade could earn as much emission as the fee it pays: a filler trading with itself would profit
+            raise ValueError("a swap's most emission must stay below its fee")
+        if not 0 <= self.swap_settle_hours < self.swap_score_after_hours <= self.swap_list_deadline_hours:
+            raise ValueError("need 0 <= swap_settle_hours < swap_score_after_hours <= swap_list_deadline_hours")
 
     @property
     def builder_fee_bps(self) -> float:
@@ -178,6 +205,15 @@ class Params:
     def recorded_proof(self, day: str) -> bool:
         """Whether `day` is scored from the histories and recorded orders alone, at a fixed hour (spec 7.2)."""
         return day >= self.recorded_proof_from
+
+    @property
+    def swap_most_per_usd(self) -> float:
+        """The most emission, in USD, one USD of a swap's size can earn (at the fastest fill)."""
+        return self.swap_emission_per_scored_usd * (1 + self.swap_speed_bonus) * self.swap_reward_rate
+
+    def swap_on(self, day: str) -> bool:
+        """Whether `day` has a swap pool (section 17): never while `swap_from` is empty."""
+        return bool(self.swap_from) and day >= self.swap_from
 
     def spot_counts(self, day: str) -> bool:
         """Whether `day`'s spot fills count for the volume pool (spec 6.9)."""

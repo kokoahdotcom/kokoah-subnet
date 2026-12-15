@@ -1,14 +1,16 @@
-"""The two pools, the pay and the weights (specification sections 5 and 6).
+"""The pools, the pay and the weights (specification sections 5, 6 and 17).
 
-The day's miner emission `A` is split into a volume pool (`volume_share`, shared by the eligible volume weights)
-and a skill pool (`skill_share`, shared by skill weight). Nothing is capped and nothing is burned: when nobody has a
-skill weight the skill pool joins the volume pool, and only a day with no weight at all goes to the fallback hotkey.
+Once the swap track is on, the swap pool comes first: `W = min(swap_share_max × A, E)`, where `E` is what the day's
+scored swaps earned, shared by swap score. The rest of the day's miner emission `A` (all of it while the track is
+off) is split into a volume pool (`volume_share`, shared by the eligible volume weights) and a skill pool
+(`skill_share`, shared by skill weight). Nothing is capped and nothing is burned: when nobody has a skill weight the
+skill pool joins the volume pool, and only the part nobody has any weight for goes to the fallback hotkey.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .params import Params
 
@@ -23,12 +25,18 @@ class Allocation:
     skill_pool: float
     volume_pays: dict[str, float]  # alpha
     skill_pays: dict[str, float]  # alpha
-    burn_alpha: float  # only when no miner has any weight
+    burn_alpha: float  # only the part no miner has any weight for
+    swap_pool: float = 0.0  # W (section 17)
+    swap_pays: dict[str, float] = field(default_factory=dict)  # alpha
+    swap_earned: float = 0.0  # E: what the day's scored swaps earned, in alpha (section 17)
 
     @property
     def pays(self) -> dict[str, float]:
-        keys = set(self.volume_pays) | set(self.skill_pays)
-        return {k: self.volume_pays.get(k, 0.0) + self.skill_pays.get(k, 0.0) for k in sorted(keys)}
+        keys = set(self.volume_pays) | set(self.skill_pays) | set(self.swap_pays)
+        return {
+            k: self.volume_pays.get(k, 0.0) + self.skill_pays.get(k, 0.0) + self.swap_pays.get(k, 0.0)
+            for k in sorted(keys)
+        }
 
     @property
     def paid_alpha(self) -> float:
@@ -47,9 +55,19 @@ def allocate(
     price_usd: float,
     params: Params,
     pool_alpha: float | None = None,
+    swap_scores: Mapping[str, float] | None = None,
+    swap_emission_alpha: float = 0.0,
 ) -> Allocation:
-    """`volume_weights`: eligible volume weights by hotkey (`day.score_day`); `skill_weights`: skill weights."""
-    pool = params.miner_pool_alpha if pool_alpha is None else pool_alpha
+    """`volume_weights`: eligible volume weights by hotkey (`day.score_day`); `skill_weights`: skill weights;
+    `swap_scores`: the day's swap scores by hotkey and `swap_emission_alpha` what they earned (`E`, section 17),
+    both empty while the swap track is off."""
+    whole = params.miner_pool_alpha if pool_alpha is None else pool_alpha
+    swap_pool, swap_pays, earned = 0.0, {}, 0.0
+    if swap_scores and swap_emission_alpha > 0 and any(v > 0 for v in swap_scores.values()):
+        earned = swap_emission_alpha
+        swap_pays = _share(min(params.swap_share_max * whole, swap_emission_alpha), swap_scores)
+        swap_pool = sum(swap_pays.values())
+    pool = whole - swap_pool  # the trading pool: split exactly as without the swap track
     has_volume = any(v > 0 for v in volume_weights.values())
     has_skill = any(v > 0 for v in skill_weights.values())
     skill_pool = pool * params.skill_share if has_skill else 0.0
@@ -59,15 +77,22 @@ def allocate(
     volume_pays = _share(volume_pool, volume_weights)
     skill_pays = _share(skill_pool, skill_weights)
     burn = pool if not volume_pays and not skill_pays else 0.0
-    return Allocation(pool, price_usd, volume_pool, skill_pool, volume_pays, skill_pays, burn)
+    return Allocation(
+        whole, price_usd, volume_pool, skill_pool, volume_pays, skill_pays, burn, swap_pool, swap_pays, earned
+    )
 
 
 def weights(allocation: Allocation, fallback_hotkey: str) -> dict[str, float]:
-    """Weight fractions summing to one: miners by pay; only when no miner has any weight, everything to the
-    fallback hotkey (the burn hotkey, or the owner hotkey when no burn hotkey is configured)."""
-    if allocation.pool_alpha <= 0 or allocation.burn_alpha > 0:
+    """Weight fractions summing to one: miners by pay, and the part no miner has any weight for to the fallback
+    hotkey (the burn hotkey, or the owner hotkey when no burn hotkey is configured): everything when no miner has
+    any weight; with the swap track on and swap pay but no trading weight, the trading pool (section 17)."""
+    pays = {k: v for k, v in allocation.pays.items() if v > 0}
+    if allocation.pool_alpha <= 0 or not pays:
         return {fallback_hotkey: 1.0}
-    return {k: v / allocation.pool_alpha for k, v in allocation.pays.items() if v > 0}
+    out = {k: v / allocation.pool_alpha for k, v in pays.items()}
+    if allocation.burn_alpha > 0:
+        out[fallback_hotkey] = out.get(fallback_hotkey, 0.0) + allocation.burn_alpha / allocation.pool_alpha
+    return out
 
 
 def to_u16(fractions: Mapping[str, float]) -> dict[str, int]:

@@ -39,6 +39,7 @@ from .skillpool import (
     volume_factor,
 )
 from .state import MinerState, advance, legacy_credit
+from .swap import swap_emission_alpha
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,10 @@ class DayInputs:
     owner_group_of: Mapping[str, str] = field(default_factory=dict)
     pool_alpha: float | None = None
     penalized_until: Mapping[str, int] = field(default_factory=dict)  # address -> day index: a report follows it
+    # the swap track (section 17), used only on a day it is on: the day's swap scores by miner hotkey (USD), and the
+    # alpha price in USD their earnings are converted at (the safe side: the day's highest sampled price)
+    swap_scores: Mapping[str, float] = field(default_factory=dict)
+    swap_price_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -287,7 +292,12 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
         for w in work:
             w.phi_hat = w.state.last_weight if w.eligible else 0.0
         volume_weights = {w.m.hotkey: w.phi_hat for w in work if w.eligible}
-    allocation = allocate(volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha)
+    swap: dict[str, float] = {}
+    earned = 0.0
+    if params.swap_on(day):  # off: the pools are exactly the trading pools
+        swap = {hk: v for hk, v in inputs.swap_scores.items() if v > 0}
+        earned = swap_emission_alpha(swap, inputs.swap_price_usd, params)
+    allocation = allocate(volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha, swap, earned)
 
     records: list[MinerRecord] = []
     states: dict[str, MinerState] = dict(inputs.states)
