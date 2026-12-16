@@ -738,11 +738,13 @@ each is recorded.
 succeeded and are in final blocks (each receipt checked against its block's hash and transactions); they carry the
 events of the configured contracts (`Locked` and `Claimed` of `HashEscrow`, `Locked` and `Delivered` of `HashPayIn`);
 both locks are under the trade's hash; the claim and the delivery are of those very locks; the entry's filler is the one
-paid; the full fee was paid; the coin is scored and priced. An entry that fails any check, or whose chain answers cannot
-be decoded (a call the chain refuses is an answer too), scores 0: a wrong list or a false addition can never pay a fake
-trade. In a day each trade (its hash, and each of its two locks) counts once, for the first entry that passes, so one
-trade and one fee are never paid twice; an exact repeat of an entry is not read again. An entry whose reads still fail
-after each endpoint's retries scores 0 and the gap is recorded: the swap side never holds the day.
+paid; the full fee was paid; the coin is scored and priced; a pay-in's customer got the alpha it bought (`HashPayIn`
+pays an alpha lock in TAO once its subnet is gone, `PaidInTao`: such a pay-in scores 0). An entry that fails any check,
+or whose chain answers cannot be decoded (a call the chain refuses is an answer too), scores 0: a wrong list or a false
+addition can never pay a fake trade. In a day each trade (its hash, and each of its two locks) counts once, for the
+first entry that passes, so one trade and one fee are never paid twice; an exact repeat of an entry is not read again.
+An entry whose reads still fail after each endpoint's retries scores 0 and the gap is recorded: the swap side never
+holds the day.
 
 **Prices.** TAO/USD at a Bittensor block is the chain's own accepted price (`TaoUsdPrice`), fed within 300 blocks;
 otherwise the trade is not scored. A coin with a price feed is priced by the feed's round in force at its lock, no
