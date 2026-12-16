@@ -81,7 +81,14 @@ from starlette.concurrency import run_in_threadpool
 
 from ..binding.unlink import Unlink, unlink_message
 from ..mechanism.params import DEFAULT
-from ..validator.swap import ENTRY_KEYS, MAX_ADDITION_TRADES, MAX_ADDITIONS, addition_message, parse_entry
+from ..validator.swap import (
+    ENTRY_KEYS,
+    MAX_ADDITION_TRADES,
+    MAX_ADDITIONS,
+    NETWORK_FEE,
+    addition_message,
+    parse_entry,
+)
 from .bundle import MAX_BUNDLE_BYTES, check_zip, is_encrypted
 from .keystore import PERMIT_DAYS, parse_permit, release_message, restore_digest, start_message, store_digest
 
@@ -895,8 +902,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"give 1 to {MAX_ADDITION_TRADES} trades and one signature")
         for i, t in enumerate(body.trades):
             try:
-                if set(t) != set(ENTRY_KEYS):
-                    raise ValueError(f"a trade has exactly the fields {', '.join(ENTRY_KEYS)}")
+                if not set(ENTRY_KEYS) <= set(t) <= {*ENTRY_KEYS, NETWORK_FEE}:
+                    raise ValueError(f"a trade has the fields {', '.join(ENTRY_KEYS)}, and {NETWORK_FEE} on Tron")
                 parse_entry(t, "check")
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"trade {i}: {exc}") from None

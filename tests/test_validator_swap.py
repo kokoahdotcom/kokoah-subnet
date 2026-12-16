@@ -165,12 +165,14 @@ def trade(
     worse: float = 0.0,  # how much less than the pool the customer got
     plain: bool = False,  # a Gamma lock delivered as plain TAO or alpha
     longer: int = 300,  # how much longer the filler's lock runs than the customer's
+    network_fee: int | None = None,  # Tron's: paid to the filler on top of the fee, in the coin's base units
 ) -> S.Entry:
     k = next(_n)
     hashlock, out_id, bt_id = h(10_000 + k), h(20_000 + k), h(30_000 + k)
     txs = [h(40_000 + 10 * k + i) for i in range(4)]
     fee = amount * fee_bps // 10_000
     size = amount / 10**decimals * coin_usd
+    network_usd = (network_fee or 0) / 10**decimals * coin_usd  # an honest fill prices it in
     if kind == "pay_in":
         out_ts, bt_lock_ts = T0 + at, T0 + at + delay
         payer, payee, locker = customer, filler, filler
@@ -190,7 +192,7 @@ def trade(
     fake.receipts[("base", txs[1])] = receipt(out_block + 1, [escrow_claimed(out_id, payee, amount, fee)])
     netuid = 39
     if kind == "pay_in":
-        net_rao = int(size * (1 - 75 / 1e4) / TAO_USD * 1e9)
+        net_rao = int((size * (1 - 75 / 1e4) - network_usd) / TAO_USD * 1e9)
         ref_block = BT0 + (out_ts - T0) // 12
         if out == 4 or (out == 1 and plain):
             pool_out, bt_amount = net_rao, net_rao
@@ -206,7 +208,7 @@ def trade(
         got = int(pool_out * (1 - worse))
     else:  # the customer sells alpha for the coin: the pool would give `tao` for it
         bt_amount = 1_000_000_000_000
-        tao = int(size / TAO_USD * 1e9)
+        tao = int((size + network_usd / (1 - 75 / 1e4)) / TAO_USD * 1e9)
         sim = S.calldata("simSwapAlphaForTao(uint16,uint64)", ["uint16", "uint64"], [netuid, bt_amount])
         fake.calls[(S.BITTENSOR, S.ALPHA_PRECOMPILE, sim, bt_block)] = "0x" + encode(["uint256"], [tao]).hex()
         got = bt_amount
@@ -234,7 +236,7 @@ def trade(
         bt_block, [payin_locked(bt_id, locker, out, netuid, hashlock, bt_amount, bt_deadline)]
     )
     fake.receipts[(S.BITTENSOR, txs[3])] = receipt(bt_done, [payin_delivered(bt_id, got, plain)])
-    return S.Entry(hashlock, filler, "base", txs[0], txs[1], txs[2], txs[3])
+    return S.Entry(hashlock, filler, "base", txs[0], txs[1], txs[2], txs[3], network_fee=network_fee)
 
 
 async def check(fake: Fake, e: S.Entry, seats: list[S.MinerSeat] = SEATS) -> S.Checked:
@@ -507,6 +509,70 @@ def test_the_list_format() -> None:
     with pytest.raises(ValueError):
         S.parse_list({"version": 1, "day": "2026-12-19", "trades": []}, DAY)
     assert json.loads(json.dumps(entries[0].as_dict())) == {**entry, "filler": FILLER}
+
+
+# a chain whose trades also pay their filler a network fee, as Tron's do (its energy): the same chain, with the most
+# added back per kind of trade
+WITH_FEE = replace(
+    DEP, chains={"base": replace(DEP.chains["base"], network_fee_max_usd={"pay_in": 0.6, "cash_out": 1.2})}
+)
+
+
+async def check_with_fee(fake: Fake, e: S.Entry) -> S.Checked:
+    return await S.Checker(WITH_FEE, fake, ON, DAY).check(e, SEATS)
+
+
+@pytest.mark.parametrize(("kind", "fee"), [("pay_in", 500_000), ("cash_out", 1_000_000)])
+async def test_a_fill_on_a_chain_with_a_network_fee_is_judged_with_the_fee_it_was_paid(kind: str, fee: int) -> None:
+    fake = Fake()
+    # 5 USDC with Tron's network fee priced in: 10% of a pay-in, 20% of a sale
+    e = trade(fake, kind=kind, out=4 if kind == "pay_in" else 3, amount=5 * 10**6, network_fee=fee)
+    c = await check_with_fee(fake, e)
+    assert c.trade.reason is None and c.trade.improvement == pytest.approx(0.0, abs=1e-4)
+    assert c.detail["network_fee_usd"] == pytest.approx(fee / 1e6) and trade_score(c.trade, ON) > 0
+    assert c.trade.size_usd == pytest.approx(5.0)  # the size is the coin locked, network fee and all
+    # without the fee recorded the trade is not scored; on a chain without one, the fill is judged without it
+    unrecorded = await check_with_fee(fake, replace(e, network_fee=None))
+    assert unrecorded.trade.reason == "no network fee recorded for this base trade"
+    plain = await check(fake, e)
+    assert plain.trade.improvement < -0.02 and trade_score(plain.trade, ON) == 0.0
+
+
+async def test_a_network_fee_is_never_added_back_above_the_deployments_most() -> None:
+    fake = Fake()
+    # a pay-in whose filler kept half the money and claims it as its network fee: only $0.60 is added back
+    e = trade(fake, out=4, amount=5 * 10**6, network_fee=2_500_000)
+    c = await check_with_fee(fake, e)
+    assert c.detail["network_fee_usd"] == pytest.approx(0.6)
+    assert c.trade.improvement < -0.3 and trade_score(c.trade, ON) == 0.0
+    # a fee as large as the whole trade leaves nothing to judge
+    whole = await check_with_fee(fake, replace(trade(fake, out=4, amount=500_000), network_fee=500_000))
+    assert whole.trade.reason == "the network fee is the whole trade"
+
+
+def test_a_network_fee_in_the_list_and_the_deployment() -> None:
+    entry = {
+        "id": h(1), "filler": FILLER, "chain": "tron", "lock_tx": h(2), "claim_tx": h(3),
+        "bittensor_lock_tx": h(4), "bittensor_deliver_tx": h(5),
+    }  # fmt: skip
+    rows = [{**entry, "network_fee": "500000"}, {**entry, "network_fee": 1_000_000}, entry]
+    bad = [{**entry, "network_fee": v} for v in ("-1", "0.5", True, "1" * 31, "")]
+    entries, dropped = S.parse_list({"version": 1, "day": DAY, "trades": rows + bad}, DAY)
+    assert [x.network_fee for x in entries] == [500_000, 1_000_000, None] and len(dropped) == len(bad)
+    assert entries[0].as_dict() == {**entry, "filler": FILLER, "network_fee": "500000"}
+    assert "network_fee" not in entries[2].as_dict()
+    with pytest.raises(ValueError, match="network_fee_max_usd"):
+        S.parse_deployment(
+            {
+                "list_url": "x",
+                "bittensor": {"rpc": ["https://bt.example"], "pay_in": PAY_IN},
+                "chains": {"tron": {**_base_raw(), "network_fee_max_usd": {"swap": 1}}},
+            }
+        )
+
+
+def _base_raw() -> dict[str, Any]:
+    return {"chain_id": 3448148188, "rpc": ["https://tron.example"], "escrow": ESCROW, "tokens": {}}
 
 
 def test_the_deployments_ship_empty_for_mainnet() -> None:

@@ -75,6 +75,17 @@ def test_a_signed_addition_is_kept_and_served_for_validators(service: TestClient
     assert entries[0].source == f"miner {ALICE.ss58_address}"
 
 
+def test_a_tron_trade_is_added_with_its_network_fee(service: TestClient, clock: Clock) -> None:
+    tron = {**TRADE, "chain": "tron", "network_fee": "500000"}
+    assert service.post("/swap/additions", json=body(clock, trades=[tron])).status_code == 200
+    doc = service.get(f"/swap/additions/{DAY}").json()
+    entries, dropped = parse_additions(doc, DAY, MINE, int(CLOSE * 1000))
+    assert [e.network_fee for e in entries] == [500_000] and not dropped
+    for fee in ("-5", "0.5"):
+        rows = [{**tron, "network_fee": fee, "id": "0x" + "12" * 32}]
+        assert service.post("/swap/additions", json=body(clock, trades=rows)).status_code == 400
+
+
 def test_what_the_service_refuses(service: TestClient, clock: Clock) -> None:
     unsigned = {**body(clock), "signature": "0x" + "00" * 64}
     assert service.post("/swap/additions", json=unsigned).status_code == 403
