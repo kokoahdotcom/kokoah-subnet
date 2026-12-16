@@ -17,6 +17,7 @@ from eth_abi.abi import encode
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
 from kokoah_subnet.validator import swap as S
+from kokoah_subnet.validator.builder_feed import NotPublished
 from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc, Unreachable
 from kokoah_subnet.validator.swap_day import SwapInputs, fetch_swap_inputs, score_swap_day
 
@@ -581,7 +582,7 @@ def test_a_network_fee_in_the_list_and_the_deployment() -> None:
     def deployment(fee_max: Any) -> S.SwapDeployment:
         return S.parse_deployment(
             {
-                "list_url": "x",
+                "list_url": "https://swap.example/{day}.json",
                 "bittensor": {"rpc": ["https://bt.example"], "pay_in": PAY_IN},
                 "chains": {"tron": {**_base_raw(), "network_fee_max_usd": fee_max}},
             }
@@ -985,7 +986,172 @@ async def test_the_days_list_and_additions_are_read_once_and_never_waited_for(tm
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         missing = await fetch_swap_inputs("test", str(dep_file), DAY, http)
-        assert len(missing.errors) == 2 and not missing.entries  # scored without either, recorded
+        assert not missing.errors and len(missing.notes) == 2 and not missing.entries  # not published: noted
         served.update({"swap.example": 200, "service.example": 200})
         got = await fetch_swap_inputs("test", str(dep_file), DAY, http)
         assert not got.errors and got.additions_doc == {"day": DAY, "additions": []}
+
+
+# --- release review: bounded work, strict values, shipped deployments ---------------------------------------------
+
+
+def test_a_value_with_a_trailing_newline_is_refused() -> None:
+    row = trade(Fake()).as_dict()
+    for k in ("id", "filler", "lock_tx", "chain"):
+        with pytest.raises(ValueError):
+            S.parse_entry({**row, k: row[k] + "\n"}, "list")
+    assert S.parse_entry(row, "list").trade_id == row["id"]
+
+
+def test_every_shipped_deployment_parses_with_https_templates() -> None:
+    raw = json.loads(S.DEPLOYMENTS_FILE.read_text())
+    assert set(raw) == {"finney", "test"}
+    for entry in raw.values():
+        if entry is None:
+            continue
+        dep = S.parse_deployment(entry)  # a broken release file fails here, not on every validator
+        assert dep.list_url.startswith("https://") and dep.additions_url.startswith("https://")
+        assert all(u.startswith("https://") for c in dep.chains.values() for u in c.rpc)
+    good = {"list_url": "https://x.example/{day}.json", "bittensor": {"rpc": ["https://bt"], "pay_in": PAY_IN}}
+    for bad in (
+        "https://x/{day}/{other}.json",
+        "https://x/{0}.json",
+        "https://x/{day",
+        "https://x/list.json",
+        "x{day}",
+    ):
+        with pytest.raises(ValueError, match="list_url"):
+            S.parse_deployment({**good, "list_url": bad, "chains": {}})
+    with pytest.raises(ValueError, match="additions_url"):
+        S.parse_deployment({**good, "additions_url": "https://x/{days}", "chains": {}})
+
+
+async def test_a_document_is_fetched_again_after_a_failure_and_read_within_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(S, "FETCH_PAUSE_S", 0.0)
+    answers: list[Any] = []
+
+    async def slow() -> Any:
+        yield b"["
+        await asyncio.sleep(5)
+        yield b"]"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        a = answers.pop(0)
+        if a == "drop":
+            raise httpx.ConnectError("reset", request=request)
+        if a == "slow":
+            return httpx.Response(200, content=slow())
+        if isinstance(a, int):
+            return httpx.Response(a)
+        return httpx.Response(200, content=a)
+
+    url = "https://swap.example/days/x.json"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        answers[:] = [503, "drop", b'{"ok": 1}']
+        assert (await S.fetch_json(http, url))[0] == {"ok": 1}  # two failures, then the document
+        answers[:] = [503, 429, "drop"]
+        with pytest.raises(ValueError, match="ConnectError"):
+            await S.fetch_json(http, url)
+        answers[:] = [404]
+        with pytest.raises(NotPublished):
+            await S.fetch_json(http, url)
+        answers[:] = [b"[" * 100_000 + b"]" * 100_000]
+        with pytest.raises(ValueError, match="not JSON"):
+            await S.fetch_json(http, url)  # nested past Python's limit: not a document
+        monkeypatch.setattr(S, "MAX_DOC_BYTES", 100)
+        answers[:] = [b"[" + b"1," * 100 + b"1]"]
+        with pytest.raises(ValueError, match="over 100 bytes"):
+            await S.fetch_json(http, url)
+        monkeypatch.setattr(S, "FETCH_TIMEOUT_S", 0.2)
+        answers[:] = ["slow", "slow", "slow"]
+        with pytest.raises(ValueError, match="TimeoutError"):
+            await S.fetch_json(http, url)  # a server that answers a byte at a time never holds the day
+
+
+async def test_an_answer_too_large_or_too_slow_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from kokoah_subnet.validator import evm
+
+    monkeypatch.setattr(evm, "MAX_ANSWER_BYTES", 1_000)
+    big = {"jsonrpc": "2.0", "id": 1, "result": "0x" + "00" * 1_000}
+    small = {"jsonrpc": "2.0", "id": 1, "result": "0x01"}
+    serve: dict[str, Any] = {}
+
+    async def slow() -> Any:
+        yield b'{"jsonrpc": "2.0",'
+        await asyncio.sleep(5)
+        yield b'"id": 1, "result": "0x01"}'
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        a = serve[request.url.host]
+        return httpx.Response(200, content=slow()) if a == "slow" else httpx.Response(200, json=a)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        rpc = Rpc("base", ["https://a.example", "https://b.example"], http, 0, attempts=1, backoff_s=0, timeout_s=0.2)
+        serve.update({"a.example": big, "b.example": small})
+        assert await rpc.call("eth_blockNumber", []) == "0x01"  # one endpoint's huge answer: the next is asked
+        serve["b.example"] = big
+        with pytest.raises(evm.Oversized):
+            await rpc.call("eth_blockNumber", [])  # every endpoint's: an answer about the chain
+        serve.update({"a.example": "slow", "b.example": "slow"})
+        with pytest.raises(Unreachable):
+            await rpc.call("eth_blockNumber", [])  # a byte at a time: cut off at the deadline
+
+
+async def test_a_kept_receipt_has_only_the_contracts_logs_and_a_down_chain_is_asked_again() -> None:
+    import time
+
+    asked: list[str] = []
+    logs = [{"address": ESCROW, "topics": ["0x01"], "data": "0x"}, {"address": JUNK, "topics": ["0x02"], "data": "0x"}]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        asked.append(body["method"])
+        result: Any = hex(8453)
+        if body["method"] == "eth_getTransactionReceipt":
+            result = {"status": "0x1", "blockNumber": "0x5", "blockHash": "0xab", "logs": logs, "from": JUNK}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        reader = S.ChainReader(DEP, http, min_interval_s=0)
+        r = await reader.receipt("base", h(1))
+        assert r == {"status": "0x1", "blockNumber": "0x5", "blockHash": "0xab", "logs": [logs[0]]}
+        reader.down["base"], reader._down_at["base"] = "gone", time.monotonic()
+        with pytest.raises(ReadError, match="unreachable"):
+            await reader.receipt("base", h(2))
+        reader._down_at["base"] = time.monotonic() - S.DOWN_FOR_S - 1
+        again = await reader.receipt("base", h(2))
+        assert again is not None and again["logs"] == [logs[0]] and "base" not in reader.down
+
+
+async def test_the_days_checks_are_bounded_and_unreadable_entries_read_again_once() -> None:
+    import time
+
+    fake = Fake()
+    good = trade(fake)
+    junk = [replace(trade(fake), lock_tx=h(900_000 + i), source="miner hkX") for i in range(6)]
+    listed_junk = [replace(trade(fake), lock_tx=h(910_000 + i)) for i in range(5)]
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [good, *listed_junk, *junk], SEATS)
+    reasons = [t.reason or "" for t in trades]
+    assert reasons[0] == "" and all("no such transaction" in r for r in reasons[1:6])  # the list is never cut short
+    assert all("no such transaction" in r for r in reasons[6:9]) and not errors
+    assert all(r.startswith(f"not read: {S.MAX_FAILED_ADDED} of this miner's") for r in reasons[9:])
+    # past the swap side's time: the rest is not read, and recorded once
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [good], SEATS, time.monotonic() - 1)
+    assert trades[0].reason == "not read: the swap side's time ran out"
+    assert errors == ["the swap side's time ran out: 1 entries not read"]
+
+    class Recovering(Fake):
+        def forget_down(self) -> None:
+            self.down.clear()
+
+    fake2 = Recovering()
+    e = trade(fake2)
+    fake2.down.add("base")  # a short outage during the run: read again once at the end, every chain asked again
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake2, ON, DAY), [e, e], SEATS)
+    assert trades[0].reason is None and trades[1].reason == "already counted" and not errors

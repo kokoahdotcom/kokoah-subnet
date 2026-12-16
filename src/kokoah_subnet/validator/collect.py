@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ import httpx
 
 from kokoah_subnet.agent.images import APPROVED_HARNESS_IMAGES
 from kokoah_subnet.binding import read_bindings, read_file_commitment, resolve_bindings
+from kokoah_subnet.chain import NETWORKS
 from kokoah_subnet.mechanism import (
     SPEC_VERSION,
     Fill,
@@ -80,8 +82,8 @@ from .hyperliquid import (
 from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
-from .swap import MinerSeat, block_at, hotkey_moves
-from .swap_day import SwapResult, day_end_s, fetch_swap_inputs, score_swap_day
+from .swap import GENESIS, MinerSeat, block_at, hotkey_moves
+from .swap_day import SwapInputs, SwapResult, day_end_s, fetch_swap_inputs, score_swap_day
 
 log = logging.getLogger("kokoah_subnet.validator")
 BLOCK_SECONDS = 12
@@ -178,6 +180,26 @@ async def day_end_block(client: Any, store: Store, day: str, head: int) -> int:
 
 
 DAY_CANDLES = ":1h-mean"  # the mark's source when it is the day's own candles
+SWAP_BUDGET_S = 3600.0  # the swap side's time for its entries: those left are recorded as not read
+SWAP_LIMIT_S = 2 * SWAP_BUDGET_S  # past this the swap side is stopped and pays nothing that day (never expected)
+
+
+class SwapNodeError(RuntimeError):
+    """The validator's own node failed a read of the swap side: the day waits, as for the traders' reads."""
+
+
+async def swap_network(cfg: ValidatorConfig, client: Any) -> tuple[str, str]:
+    """The network whose Kokoah Swap deployment applies, and why none could be chosen: the configured network when
+    it is named (or a deployment file is given), else the one whose genesis block the validator's node serves."""
+    if cfg.swap_deployment or cfg.network in NETWORKS:
+        return cfg.network, ""
+    try:
+        genesis = str(await client._block_hash(0)).lower()  # noqa: SLF001 - the SDK has no public genesis read
+    except Exception as exc:  # noqa: BLE001 - recorded: the swap side then reads nothing
+        return "", f"swap deployment: cannot tell the network of {cfg.network} ({type(exc).__name__}: {exc})"[:500]
+    if genesis not in GENESIS:
+        return "", f"swap deployment: {cfg.network} serves no known network (genesis {genesis[:18]}…)"
+    return GENESIS[genesis], ""
 
 
 async def tao_usd_mark(
@@ -359,21 +381,30 @@ async def swap_side(
 ) -> tuple[SwapResult, float]:
     """The swap day's scores (section 17), by the hotkeys the weights go to, and the price their earnings convert at:
     its list and additions, every entry checked on chain, the seats at its last block. Failures are recorded in the
-    result, never raised (the validator's own node aside)."""
-    if swap_http is not None:
-        swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, swap_day, swap_http)
+    result; the validator's own node's raise SwapNodeError (`collect_and_score` stops every other one)."""
+    deadline = time.monotonic() + SWAP_BUDGET_S
+    network, why = await swap_network(cfg, client)
+    if not network:
+        swap_in = SwapInputs(None, errors=[why])
+    elif swap_http is not None:
+        swap_in = await fetch_swap_inputs(network, cfg.swap_deployment, swap_day, swap_http)
     else:
         async with httpx.AsyncClient(timeout=30) as swap_client:
-            swap_in = await fetch_swap_inputs(cfg.network, cfg.swap_deployment, swap_day, swap_client)
+            swap_in = await fetch_swap_inputs(network, cfg.swap_deployment, swap_day, swap_client)
     current = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in snap.neurons]
     day_end_seats: list[MinerSeat] = []
 
     async def seats_at_day_end() -> list[MinerSeat]:
-        at = await snapshot(client, cfg.netuid, await day_end_block(client, store, swap_day, snap.block))
+        try:
+            at = await snapshot(client, cfg.netuid, await day_end_block(client, store, swap_day, snap.block))
+        except Exception as exc:
+            raise SwapNodeError(f"the subnet at the end of {swap_day}: {type(exc).__name__}: {exc}") from exc
         day_end_seats[:] = [MinerSeat(n.uid, n.hotkey, n.coldkey, n.block_at_registration or 0) for n in at.neurons]
         return day_end_seats
 
-    result = await score_swap_day(swap_in, swap_day, seats_at_day_end, params, swap_reader, swap_http, current)
+    result = await score_swap_day(
+        swap_in, swap_day, seats_at_day_end, params, swap_reader, swap_http, current, deadline
+    )
     # a hotkey swapped since the swap day ended (the same UID, coldkey and registration under a new hotkey) keeps that
     # day's swap pay: it is paid to the hotkey the weights go to
     moves = {old: new for old, new in hotkey_moves(day_end_seats, current).items() if old in result.scores}
@@ -399,7 +430,10 @@ async def swap_day_price(
     hourly TAO/USD close (section 17); 0 and why when either is missing."""
     start_ms, end_ms = day_bounds_ms(swap_day)
     blocks = day_sample_blocks(snap.block, now.timestamp(), start_ms / 1000, snap.tempo, params.price_samples)
-    samples = await price_samples(client, cfg.netuid, blocks)
+    try:
+        samples = await price_samples(client, cfg.netuid, blocks)
+    except Exception as exc:
+        raise SwapNodeError(f"the pool price of {swap_day}: {type(exc).__name__}: {exc}") from exc
     if not samples:
         return 0.0, blocks, f"no price samples of {swap_day}"
     try:
@@ -1307,13 +1341,21 @@ async def collect_and_score(
     for _, old_hk, new_hk in store.swaps_through(day):
         if old_hk in states and new_hk not in states:
             states[new_hk] = fresh_identity(states.pop(old_hk))
-    # the swap side, last: it can only add recorded errors, never hold the traders' day (section 17)
+    # the swap side, last: it can only add recorded errors, never hold or fail the traders' day (section 17); only
+    # the validator's own node failing it makes the day wait, as the traders' reads of that node do
     swap_result: SwapResult | None = None
     swap_price_usd = 0.0
     if swap_day is not None:
-        swap_result, swap_price_usd = await swap_side(
-            cfg, swap_day, store, hl, client, snap, now, params, swap_http, swap_reader
-        )
+        try:
+            swap_result, swap_price_usd = await asyncio.wait_for(
+                swap_side(cfg, swap_day, store, hl, client, snap, now, params, swap_http, swap_reader), SWAP_LIMIT_S
+            )
+        except SwapNodeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded; the swap pool pays nothing that day
+            message = f"the swap side of {swap_day} failed: {type(exc).__name__}: {exc}"[:500]
+            swap_result, swap_price_usd = SwapResult({}, {"day": swap_day, "failed": message}, [message]), 0.0
+        assert swap_result is not None
         for message in swap_result.errors:
             store.put_error(day, None, None, "swap", message[:500])
 
