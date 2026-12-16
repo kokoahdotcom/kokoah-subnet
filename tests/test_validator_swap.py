@@ -577,6 +577,7 @@ def test_a_network_fee_in_the_list_and_the_deployment() -> None:
     assert [x.network_fee for x in entries] == [500_000, 1_000_000, None] and len(dropped) == len(bad)
     assert entries[0].as_dict() == {**entry, "filler": FILLER, "network_fee": "500000"}
     assert "network_fee" not in entries[2].as_dict()
+
     def deployment(fee_max: Any) -> S.SwapDeployment:
         return S.parse_deployment(
             {

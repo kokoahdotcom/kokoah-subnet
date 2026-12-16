@@ -165,10 +165,11 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
             _addr(a, f"{name} token"): Token(str(t["symbol"]), int(t["decimals"])) for a, t in c["tokens"].items()
         }
         raw_max = c.get("network_fee_max_usd") or {}
+        amounts = raw_max.values() if isinstance(raw_max, Mapping) else ()
         if raw_max and (
             not isinstance(raw_max, Mapping)
             or set(raw_max) != {"pay_in", "cash_out"}
-            or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v < 1e6 for v in raw_max.values())
+            or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v < 1e6 for v in amounts)
         ):
             raise ValueError(f"{name} network_fee_max_usd: give pay_in and cash_out, each a USD amount")
         fee_max = {str(k): float(v) for k, v in raw_max.items()}
