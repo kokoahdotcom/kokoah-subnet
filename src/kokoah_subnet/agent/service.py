@@ -42,6 +42,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -69,6 +70,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     create_engine,
     func,
     insert,
@@ -98,6 +100,8 @@ SUBMIT_ATTEMPTS_PER_HOUR = 6  # uploads one hotkey may send, accepted or refused
 UPLOADS_AT_ONCE = 8  # bodies received at the same time (one per hotkey); more are told to try again
 UPLOAD_DEADLINE_S = 120.0  # the whole body (20 MB at about 1.4 Mbit/s); a slower one is cut off
 KEEP_BUNDLES_PER_HOTKEY = 5  # older bundles are deleted unless an unreleased key copy names them
+SIGNATURE_RE = re.compile(r"0x[0-9a-f]{128}")  # one spelling of a hotkey's signature, so a copy is a copy
+ADDITIONS_CLOSE_EARLY_S = 900  # a day stops taking additions this long before validators read them (clocks differ)
 KEEP_LEFT_BUNDLES_S = 30 * 86_400  # a bundle of a hotkey no longer registered, after this long
 PRUNE_EVERY_S = 6 * 3600
 UNLINK_PAGE = 5000  # the most unlinks one answer lists
@@ -152,6 +156,8 @@ swap_additions = Table(  # swap miners' signed additions of Kokoah Swap trades a
     Column("time_ms", BigInteger, nullable=False),
     Column("trades", Text, nullable=False),  # the signed list, as JSON
     Column("received_at", Float, nullable=False),
+    Column("digest", String(64), nullable=False),  # sha256 of the trades as signed: one addition of them per day
+    UniqueConstraint("hotkey", "day", "digest"),
 )
 linked = Table(  # every link a binding on chain has named (hotkey and address): the links an unlink can end
     "subnet_links_seen",
@@ -865,12 +871,14 @@ def create_app(
         return {"unlinks": [unlink_row(r) for r in rows], "next": cursor}
 
     def swap_day_window(day: str) -> tuple[float, float]:
-        """When a day takes additions: from its start until its swaps are scored (section 17)."""
+        """When a day takes additions: from its start until a quarter hour before its swaps are scored (section 17)."""
         try:
             start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
         except ValueError:
             raise HTTPException(status_code=400, detail="day is YYYY-MM-DD") from None
-        return start, start + 86_400 + DEFAULT.swap_scored_after_hours * 3600
+        return start, start + 86_400 + DEFAULT.swap_scored_after_hours * 3600 - ADDITIONS_CLOSE_EARLY_S
+
+    additions_lock = threading.Lock()  # the cap is counted and the addition stored as one step
 
     @app.post("/swap/additions")
     async def swap_add(request: Request) -> dict[str, Any]:
@@ -893,13 +901,17 @@ def create_app(
     def add_swap_trades(body: SwapAddition) -> dict[str, Any]:
         hk = check_hotkey(body.hotkey)
         opens, closes = swap_day_window(body.day)
+        if not DEFAULT.swap_on(body.day):
+            raise HTTPException(status_code=403, detail=f"the swap track does not count {body.day}")
         now_ms = clock() * 1000
         if not opens * 1000 <= now_ms < closes * 1000 or body.time_ms > closes * 1000:
             raise HTTPException(status_code=403, detail=f"{body.day} does not take additions now")
         if abs(now_ms - body.time_ms) > SIGNED_REQUEST_WINDOW_MS:
             raise HTTPException(status_code=400, detail="the time is not within 5 minutes of now: sign again")
-        if not 0 < len(body.trades) <= MAX_ADDITION_TRADES or len(body.signature) > 200:
-            raise HTTPException(status_code=400, detail=f"give 1 to {MAX_ADDITION_TRADES} trades and one signature")
+        if not 0 < len(body.trades) <= MAX_ADDITION_TRADES:
+            raise HTTPException(status_code=400, detail=f"give 1 to {MAX_ADDITION_TRADES} trades")
+        if not SIGNATURE_RE.fullmatch(body.signature):
+            raise HTTPException(status_code=400, detail="the signature is 0x and 128 lowercase hex digits")
         for i, t in enumerate(body.trades):
             try:
                 if not set(ENTRY_KEYS) <= set(t) <= {*ENTRY_KEYS, NETWORK_FEE}:
@@ -910,22 +922,31 @@ def create_app(
         if not verify(addition_message(body.day, hk, body.trades, body.time_ms), body.signature, hk):
             raise HTTPException(status_code=403, detail="not signed by the hotkey")
         require_registered(hk)
-        with engine.begin() as c:
+        signed = json.dumps(body.trades, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(signed.encode()).hexdigest()
+        with additions_lock, engine.begin() as c:
             used = c.execute(
                 select(func.count())
                 .select_from(swap_additions)
                 .where(swap_additions.c.hotkey == hk, swap_additions.c.day == body.day)
             ).scalar_one()
+            if c.execute(
+                select(swap_additions.c.signature).where(
+                    (swap_additions.c.signature == body.signature)
+                    | (
+                        (swap_additions.c.hotkey == hk)
+                        & (swap_additions.c.day == body.day)
+                        & (swap_additions.c.digest == digest)
+                    )
+                )
+            ).first():
+                raise HTTPException(status_code=409, detail="these trades were added already")
             if used >= MAX_ADDITIONS:
                 raise HTTPException(status_code=429, detail=f"{MAX_ADDITIONS} additions a day per hotkey")
-            if c.execute(
-                select(swap_additions.c.signature).where(swap_additions.c.signature == body.signature)
-            ).first():
-                raise HTTPException(status_code=409, detail="this addition was sent already")
             c.execute(
                 insert(swap_additions).values(
-                    signature=body.signature, hotkey=hk, day=body.day, time_ms=body.time_ms,
-                    trades=json.dumps(body.trades, sort_keys=True, separators=(",", ":")), received_at=clock(),
+                    signature=body.signature, hotkey=hk, day=body.day, time_ms=body.time_ms, trades=signed,
+                    received_at=clock(), digest=digest,
                 )
             )  # fmt: skip
         return {"accepted": len(body.trades), "day": body.day}
