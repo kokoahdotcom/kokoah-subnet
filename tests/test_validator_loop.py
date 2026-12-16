@@ -2831,6 +2831,54 @@ async def test_a_missing_swap_list_is_recorded_and_the_day_scored(tmp_path: Path
     assert json.loads(store.day(DAY) or "{}")["swap"]["day"] == PREV
 
 
+@pytest.mark.parametrize("answer", ["404", "503", "refused", "timeout", "html", "junk", "undeployed"])
+async def test_with_no_swap_service_the_traders_are_paid_exactly_as_today(tmp_path: Path, answer: str) -> None:
+    """The swap track on before Kokoah Swap's list and the subnet's additions exist (or with no deployment at all):
+    the day is scored at its hour with exactly the weights of the track off, and the swap pool pays nothing."""
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if answer == "refused":
+            raise httpx.ConnectError("connection refused", request=request)
+        if answer == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if answer == "html":
+            return httpx.Response(200, text="<html><body>bad gateway</body></html>")
+        if answer == "junk":
+            return httpx.Response(200, json={"version": 99, "trades": "none"})
+        return httpx.Response(int(answer))
+
+    dep = tmp_path / "dep.json"
+    results = []
+    for name, params in (("off", DEFAULT), ("on", replace(DEFAULT, swap_from=PREV))):
+        (tmp_path / name).mkdir()
+        cfg, store, hl, chain, _, _ = _setup(tmp_path / name)
+        deployment = {
+            "list_url": "https://swap.example/{day}.json",
+            "additions_url": "https://service.example/swap/additions/{day}",
+            "bittensor": {"rpc": ["https://bt.example"], "pay_in": "0x" + "a1" * 20},
+            "chains": {},
+        }
+        dep.write_text(json.dumps({cfg.network: None} if answer == "undeployed" else deployment))
+        cfg = replace(cfg, swap_deployment=str(dep))
+        store.set_meta(f"day_end_block:{PREV}", "9000")  # the fake chain's blocks are stamped from now
+        swap_http = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        try:
+            results.append((await collect_and_score(cfg, DAY, store, hl, chain, params, swap_http=swap_http), store))
+        finally:
+            await hl.close()
+            await swap_http.aclose()
+    (off, _), (on, store) = results
+    assert on.weights(BURN) == off.weights(BURN) and on.allocation == off.allocation
+    assert on.allocation.swap_pool == 0.0 and sum(on.allocation.volume_pays.values()) > 0
+    rows = [r["message"] for r in store.execute_sql("select message from errors where stage = 'swap'")]
+    swap = json.loads(store.day(DAY) or "{}")["swap"]
+    if answer == "undeployed":  # nothing to read: a note in the day, no error
+        assert not rows and swap["deployed"] is False
+    else:
+        assert any(m.startswith("swap list:") for m in rows) and any(m.startswith("swap additions:") for m in rows)
+        assert swap["deployed"] is True and swap["list_entries"] == 0 and swap["scores"] == {}
+
+
 async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
