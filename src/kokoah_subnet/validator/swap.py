@@ -75,6 +75,7 @@ ESCROW_LOCKED = _topic("Locked(bytes32,address,address,address,uint128,uint64,by
 ESCROW_CLAIMED = _topic("Claimed(bytes32,address,uint128,uint128,bytes32,bytes32)")
 PAYIN_LOCKED = _topic("Locked(bytes32,address,uint8,uint16,bytes32,uint64,uint64)")
 PAYIN_DELIVERED = _topic("Delivered(bytes32,uint64,bool)")
+PAYIN_PAID_IN_TAO = _topic("PaidInTao(bytes32)")  # an alpha lock paid in TAO: its subnet is gone
 PAYIN_KINDS = {1: "tao_to_gamma", 2: "alpha_to_gamma", 3: "alpha", 4: "tao"}
 LOCK_STRUCT = (
     "uint8", "uint8", "uint16", "address", "uint64", "uint64", "uint64", "uint64", "uint64",
@@ -740,6 +741,9 @@ class Checker:
         if kind is None or len(delivered) != 1:
             raise Unscored("the delivery is not of the Bittensor lock (refunded or open)")
         got_amount, plain = decode(["uint64", "bool"], _data(delivered[0]))
+        paid_in_tao = any(
+            str(x["topics"][1]).lower() == bt_id for x in _events(dl_r, self.dep.pay_in, PAYIN_PAID_IN_TAO)
+        )
         detail.update(
             outside_lock_id=out_id, bittensor_lock_id=bt_id, kind_on_bittensor=kind, netuid=int(netuid),
             outside_block=lock.block, bittensor_block=bt.block, amount=str(amount), delivered=str(got_amount),
@@ -788,6 +792,8 @@ class Checker:
         net = 1 - p.swap_fee_bps / 1e4
         # what the customer got against the pool after the fee
         if trade_kind == "pay_in":
+            if paid_in_tao:  # the delivered amount is TAO, not the alpha the customer bought
+                raise Unscored("the customer was paid TAO for alpha: its subnet is gone")
             ref_block = await bittensor_block_at(self.reader, lock.ts, bt.block, bt.ts)
             tao_usd = await self.tao_usd(ref_block)
             if tao_usd is None:

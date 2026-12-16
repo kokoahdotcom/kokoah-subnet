@@ -645,6 +645,28 @@ async def test_gamma_locks_are_measured_against_minting() -> None:
     assert trade_score(short.trade, ON) == 0.0  # 5% less Gamma than minting gives
 
 
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_alpha_paid_in_tao_because_its_subnet_is_gone(kind: str) -> None:
+    """HashPayIn pays an alpha lock in TAO once its subnet is gone (`PaidInTao`, the delivered amount then TAO): a
+    pay-in's customer did not get the alpha it bought, so it scores nothing; a cash-out's customer was paid the coin
+    at the price checked at its lock, so it stands."""
+    fake = Fake()
+    e = trade(fake, kind=kind, out=3)
+    dl = fake.receipts[(S.BITTENSOR, e.bittensor_deliver_tx)]
+    bt_id = dl["logs"][0]["topics"][1]
+    dl["logs"].append({"address": PAY_IN, "topics": [S.PAYIN_PAID_IN_TAO, bt_id], "data": "0x"})
+    c = await check(fake, e)
+    if kind == "pay_in":
+        assert c.trade.reason == "the customer was paid TAO for alpha: its subnet is gone"
+    else:
+        assert c.trade.reason is None
+    other = trade(fake, kind=kind, out=3)  # another lock's PaidInTao changes nothing
+    fake.receipts[(S.BITTENSOR, other.bittensor_deliver_tx)]["logs"].append(
+        {"address": PAY_IN, "topics": [S.PAYIN_PAID_IN_TAO, h(1)], "data": "0x"}
+    )
+    assert (await check(fake, other)).trade.reason is None
+
+
 async def test_a_stale_tao_price_on_bittensor_scores_nothing() -> None:
     fake = Fake()
     e = trade(fake)
