@@ -65,7 +65,7 @@ MAX_ADDITION_TRADES = 20  # per signed addition
 MAX_ADDITIONS = 5  # per hotkey and day: the earliest signed count
 ENTRY_KEYS = ("id", "filler", "chain", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx")
 NETWORK_FEE = "network_fee"  # optional, after the seven: a trade's network fee on a chain with one (Tron)
-NETWORK_FEE_RE = re.compile(r"^[0-9]{1,30}$")  # whole base units of the trade's coin
+NETWORK_FEE_RE = re.compile(r"[0-9]{1,30}")  # whole base units of the trade's coin (matched whole)
 CHAIN_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 MAX_FEED_PHASES = 4  # a feed's current phase and up to three before it
 HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
@@ -164,9 +164,14 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
         tokens = {
             _addr(a, f"{name} token"): Token(str(t["symbol"]), int(t["decimals"])) for a, t in c["tokens"].items()
         }
-        fee_max = {str(k): float(v) for k, v in c.get("network_fee_max_usd", {}).items()}
-        if not set(fee_max) <= {"pay_in", "cash_out"} or not all(0 <= v < 1e6 for v in fee_max.values()):
+        raw_max = c.get("network_fee_max_usd") or {}
+        if raw_max and (
+            not isinstance(raw_max, Mapping)
+            or set(raw_max) != {"pay_in", "cash_out"}
+            or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v < 1e6 for v in raw_max.values())
+        ):
             raise ValueError(f"{name} network_fee_max_usd: give pay_in and cash_out, each a USD amount")
+        fee_max = {str(k): float(v) for k, v in raw_max.items()}
         chains[name] = OutsideChain(
             name=name,
             chain_id=int(c["chain_id"]),
@@ -248,7 +253,7 @@ def parse_entry(raw: Any, source: str) -> Entry:
     if not CHAIN_RE.match(str(raw.get("chain", ""))):
         raise ValueError("chain is not a chain name")
     fee = raw.get(NETWORK_FEE)
-    if fee is not None and (isinstance(fee, bool) or not NETWORK_FEE_RE.match(str(fee))):
+    if fee is not None and (isinstance(fee, bool) or not NETWORK_FEE_RE.fullmatch(str(fee))):
         raise ValueError("network_fee is not a whole number of the coin's base units")
     return Entry(
         trade_id=fields["id"],

@@ -387,6 +387,9 @@ async def test_an_invalid_list_entry_does_not_hide_a_valid_addition() -> None:
     wrong = replace(e, filler=CUSTOMER)  # the list names the wrong filler
     trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [wrong, replace(e, source="miner hk")], SEATS)
     assert trades[0].reason is not None and trades[1].reason is None
+    # and the addition is what pays: the failed list row does not hold the trade's id
+    assert swap_scores(trades, ON) == {"hk-filler": pytest.approx(trade_score(trades[1], ON))}
+    assert trade_score(trades[1], ON) > 0
 
 
 async def test_a_trade_the_list_misses_that_a_miner_adds() -> None:
@@ -545,9 +548,22 @@ async def test_a_network_fee_is_never_added_back_above_the_deployments_most() ->
     c = await check_with_fee(fake, e)
     assert c.detail["network_fee_usd"] == pytest.approx(0.6)
     assert c.trade.improvement < -0.3 and trade_score(c.trade, ON) == 0.0
+    # a sale's payout gets at most its own most added back
+    sale = await check_with_fee(fake, trade(fake, kind="cash_out", out=3, amount=5 * 10**6, network_fee=3_000_000))
+    assert sale.detail["network_fee_usd"] == pytest.approx(1.2) and trade_score(sale.trade, ON) == 0.0
     # a fee as large as the whole trade leaves nothing to judge
     whole = await check_with_fee(fake, replace(trade(fake, out=4, amount=500_000), network_fee=500_000))
     assert whole.trade.reason == "the network fee is the whole trade"
+
+
+async def test_the_lists_network_fee_holds_against_a_larger_one_in_an_addition() -> None:
+    fake = Fake()
+    priced = trade(fake, out=4, amount=5 * 10**6, network_fee=500_000)  # the fill kept $0.50
+    listed = replace(priced, network_fee=100_000)  # the list recorded $0.10: the fill is 8% worse than the pool
+    added = replace(priced, source="miner hk-filler")  # the filler's addition claims the $0.50
+    trades, details, _ = await S.check_day(S.Checker(WITH_FEE, fake, ON, DAY), [listed, added], SEATS)
+    assert trades[0].reason is None and trades[0].improvement < -0.02
+    assert trades[1].reason == "already counted" and swap_scores(trades, ON) == {}
 
 
 def test_a_network_fee_in_the_list_and_the_deployment() -> None:
@@ -556,19 +572,28 @@ def test_a_network_fee_in_the_list_and_the_deployment() -> None:
         "bittensor_lock_tx": h(4), "bittensor_deliver_tx": h(5),
     }  # fmt: skip
     rows = [{**entry, "network_fee": "500000"}, {**entry, "network_fee": 1_000_000}, entry]
-    bad = [{**entry, "network_fee": v} for v in ("-1", "0.5", True, "1" * 31, "")]
+    bad = [{**entry, "network_fee": v} for v in ("-1", "0.5", True, "1" * 31, "", "500000\n", 0.5)]
     entries, dropped = S.parse_list({"version": 1, "day": DAY, "trades": rows + bad}, DAY)
     assert [x.network_fee for x in entries] == [500_000, 1_000_000, None] and len(dropped) == len(bad)
     assert entries[0].as_dict() == {**entry, "filler": FILLER, "network_fee": "500000"}
     assert "network_fee" not in entries[2].as_dict()
-    with pytest.raises(ValueError, match="network_fee_max_usd"):
-        S.parse_deployment(
+    def deployment(fee_max: Any) -> S.SwapDeployment:
+        return S.parse_deployment(
             {
                 "list_url": "x",
                 "bittensor": {"rpc": ["https://bt.example"], "pay_in": PAY_IN},
-                "chains": {"tron": {**_base_raw(), "network_fee_max_usd": {"swap": 1}}},
+                "chains": {"tron": {**_base_raw(), "network_fee_max_usd": fee_max}},
             }
         )
+
+    for fee_max in ({"swap": 1}, {"pay_in": 1}, {"pay_in": True, "cash_out": 1}, {"pay_in": -1, "cash_out": 1}, [1]):
+        with pytest.raises(ValueError, match="network_fee_max_usd"):
+            deployment(fee_max)
+    assert deployment(None).chains["tron"].network_fee_max_usd == {}
+    assert deployment({"pay_in": 4, "cash_out": 15.5}).chains["tron"].network_fee_max_usd == {
+        "pay_in": 4.0,
+        "cash_out": 15.5,
+    }
 
 
 def _base_raw() -> dict[str, Any]:
