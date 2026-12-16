@@ -343,9 +343,9 @@ several). A fill made before the UID was registered, after it was deregistered, 
 paid. After a coldkey swap, fill from the address whose mirror is the new coldkey.
 
 **A trade the daily list missed.** Validators find each day's trades in Kokoah Swap's daily list. If one of yours is
-missing, add it before it is scored (01:00 UTC two days after the trade's day), signed by your hotkey, with the trade's
-hash and the hashes of its four transactions (the lock and the claim on the outside chain, the lock and the delivery on
-Bittensor), in a JSON list. After a hotkey swap, sign with the new hotkey:
+missing, add it by 00:45 UTC two days after the trade's day (a quarter hour before it is scored), signed by your
+hotkey, with the trade's hash and the hashes of its four transactions (the lock and the claim on the outside chain,
+the lock and the delivery on Bittensor), in a JSON list. After a hotkey swap, sign with the new hotkey:
 
 ```sh
 cat > trades.json <<'JSON'
@@ -358,5 +358,7 @@ kokoah-subnet swap add --service https://api.kokoah.com/miners --day 2026-12-20 
 
 Validators check every trade on the chains, wherever it was listed: a trade that is not real, not yours or not settled
 earns nothing, and each trade counts once. Only your own fills count (the filler address's mapped account is your
-hotkey's coldkey). Up to 5 additions a day, 20 trades each. A Tron trade also carries its `network_fee` (in USDT's base
-units), as in the daily list.
+hotkey's coldkey). Up to 5 additions a day, 20 trades each, and the same trades once. A day takes additions until a
+quarter hour before validators score it (00:45 UTC two days after it). Add only trades you checked: after 3 of your
+added trades fail their checks in a day, validators stop reading the rest of your additions for that day. A Tron trade
+also carries its `network_fee` (in USDT's base units), as in the daily list.

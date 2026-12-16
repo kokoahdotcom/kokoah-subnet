@@ -716,10 +716,14 @@ with each, since each of those paid its own fee. It counts when both legs comple
 Bittensor lock delivered) in blocks stamped within 2 hours after that day ends. A swap day is scored and paid with the
 next day, when that day is scored at its usual hour (one hour after it ends, §3): the traders' day keeps its hour and
 never waits for the swap side, and by then the list is long published and every leg final. The swap side runs after the
-traders' part of that day and can only add recorded errors; a chain none of whose endpoints answers three reads in a row
-is not asked again in that run. Only final blocks are read. Every validator that can read every entry gets the same
-result whenever it runs; only reads that still fail after each endpoint's retries can differ between validators, and
-each is recorded.
+traders' part of that day and can only add recorded errors: nothing on it fails or holds the traders' day, except the
+validator's own node failing a read the traders' part also needs (then the day is tried again later). A chain none of
+whose endpoints answers three reads in a row is not asked for 30 minutes; an entry that cannot be read is read once
+more at the end, every chain asked again, and only then is the day settled, in entry order, from the final answers. The work is bounded: every read has a deadline and a size limit (an answer over
+2 MB from every endpoint of a chain is an answer: the entry scores nothing), a miner's additions stop being read after
+3 of their entries fail their checks, and entries left after the swap side's hour are recorded as not read. Only final
+blocks are read. Every validator that can read every entry in time gets the same result whenever it runs; only reads
+that still fail after the retries, or entries left unread, can differ between validators, and each is recorded.
 
 **Finding the trades.** Validators do not scan whole chains.
 
@@ -727,15 +731,18 @@ each is recorded.
   release): `{"version": 1, "day": "YYYY-MM-DD", "trades": [{"id", "filler", "chain", "lock_tx", "claim_tx",
   "bittensor_lock_tx", "bittensor_deliver_tx"}]}`: the trade's hash, the filler's address, the outside chain, and the
   transactions of the outside lock and its claim and of the Bittensor lock and its delivery, published once within hours
-  after the day. A Tron trade adds `network_fee` after the seven fields. A list that is not there when the swap day is
-  scored is recorded, and the swap day is scored without it.
-- **Miners' additions.** A swap miner adds trades the list misses, in the same fields, until the swap day is scored (25
-  hours after it ends): `kokoah-subnet swap add` signs `kokoah-swap-add-1 day=<day> trades=<sha256 of the trades' JSON>
-  hotkey=<ss58> time=<unix ms>` with its hotkey and sends it to the subnet's service, which serves every addition to
-  validators (`GET /swap/additions/<day>`). At most 5 additions a day per hotkey, 20 trades each, each trade with
-  exactly the list's 7 fields (and `network_fee` on Tron). Validators keep only additions the hotkey signed while
-  registered (at the swap day's last block, or under the hotkey that seat moved to since by a hotkey swap), by the time
-  the swap day is scored, and of them only the signer's own fills (the filler's mapped account is the hotkey's coldkey).
+  after the day. A Tron trade adds `network_fee` after the seven fields; a list holds at most 20,000 trades. A list
+  not published when the swap day is scored (404) is noted; one that cannot be fetched after three tries is recorded
+  as an error; either way the swap day is scored without it.
+- **Miners' additions.** A swap miner adds trades the list misses, in the same fields, until a quarter hour before the
+  swap day is scored (25 hours after it ends): `kokoah-subnet swap add` signs `kokoah-swap-add-1 day=<day>
+  trades=<sha256 of the trades' JSON> hotkey=<ss58> time=<unix ms>` with its hotkey (sent as `0x` and 128 lowercase hex
+  digits, the only spelling taken) and sends it to the subnet's service, which serves every addition to validators
+  (`GET /swap/additions/<day>`). At most 5 additions a day per hotkey, 20 trades each, the same trades once a day, each
+  trade with exactly the list's 7 fields (and `network_fee` on Tron); only days the swap track counts take additions.
+  Validators keep only additions the hotkey signed while registered (at the swap day's last block, or under the hotkey
+  that seat moved to since by a hotkey swap), by the time the swap day is scored, each signed addition once, and of
+  them only the signer's own fills (the filler's mapped account is the hotkey's coldkey).
 
 **The checks**, for every entry wherever it came from (`src/kokoah_subnet/validator/swap.py`): the four transactions
 succeeded and are in final blocks (each receipt checked against its block's hash and transactions); they carry the

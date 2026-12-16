@@ -227,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     vrun.add_argument(
         "--swap-deployment",
         default=os.environ.get("KOKOAH_SWAP_DEPLOYMENT", ""),
-        help="a Kokoah Swap deployment file to read instead of the release's (test networks)",
+        help="test networks only: a Kokoah Swap deployment file to read instead of the release's",
     )
     vrun.add_argument(
         "--swap-from",
@@ -435,6 +435,9 @@ def _validator(args: argparse.Namespace) -> int:
             watch=args.watch,
         )
         params = DEFAULT
+        if args.swap_deployment and args.network == "finney":
+            print("--swap-deployment (or KOKOAH_SWAP_DEPLOYMENT) is for test networks: mainnet uses the release's")
+            return 2
         if args.swap_from:
             if args.network == "finney":
                 print("--swap-from is for test networks: on mainnet the swap track starts with a release")

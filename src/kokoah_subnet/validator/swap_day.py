@@ -2,10 +2,12 @@
 additions, then every entry checked on chain (`swap.py`).
 
 A swap day is scored with the next day, when that day is scored: by then its list is long published and every leg is
-final, so nothing here waits. A list or additions that cannot be fetched, and an entry that cannot be read, are
-recorded as errors and the swap day is scored with what could be read; the traders' day never waits for the swap
-side. Who is paid comes from the subnet as it was at the swap day's last block, read from the validator's own node, so
-every validator finds the same seats whenever it scores. Nothing here runs while the track is off.
+final, so nothing here waits long. A list or additions not published (404) are noted, and the swap day is scored
+without them; ones that cannot be fetched (after a few tries), and an entry that cannot be read, are recorded as
+errors and the swap day is scored with what could be read. The traders' day never waits for the swap side, and no
+failure here fails it (`collect.swap_side`). Who is paid comes from the subnet as it was at the swap day's last
+block, read from the validator's own node, so every validator finds the same seats whenever it scores. Nothing here
+runs while the track is off.
 """
 
 from __future__ import annotations
@@ -67,7 +69,12 @@ class SwapResult:
 
 async def fetch_swap_inputs(network: str, deployment_path: str, day: str, http: httpx.AsyncClient) -> SwapInputs:
     """The swap day's list and additions, fetched once (never waited for): what cannot be fetched is recorded."""
-    dep = deployment_for(network, deployment_path or None)
+    try:
+        dep = deployment_for(network, deployment_path or None)
+    except Exception as exc:  # noqa: BLE001 - a broken deployment file pays no swaps; it never fails the day
+        out = SwapInputs(None)
+        out.errors.append(f"swap deployment: unreadable ({type(exc).__name__}: {exc}); no swap scores"[:500])
+        return out
     out = SwapInputs(dep)
     if dep is None:
         out.notes.append(f"Kokoah Swap is not deployed on {network}: no swap scores")
@@ -76,12 +83,18 @@ async def fetch_swap_inputs(network: str, deployment_path: str, day: str, http: 
         doc, out.list_sha256 = await fetch_json(http, dep.list_url.format(day=day))
         out.entries, dropped = parse_list(doc, day)
         out.notes.extend(dropped)
-    except (NotPublished, httpx.HTTPError, ValueError) as exc:
-        out.errors.append(f"swap list: {exc}; scored without it")
+    except NotPublished as exc:  # nothing published (yet): a note, not a fault of this validator
+        out.notes.append(f"swap list: {exc}; scored without it")
+    except (httpx.HTTPError, ValueError, RecursionError) as exc:
+        out.errors.append(
+            f"swap list: {type(exc).__name__ if isinstance(exc, RecursionError) else exc}; scored without it"
+        )
     if dep.additions_url:
         try:
             out.additions_doc, _ = await fetch_json(http, dep.additions_url.format(day=day))
-        except (NotPublished, httpx.HTTPError, ValueError) as exc:  # the service answers every day, empty or not
+        except NotPublished as exc:
+            out.notes.append(f"swap additions: {exc}; scored without them")
+        except (httpx.HTTPError, ValueError) as exc:  # the service answers every day, empty or not
             out.errors.append(f"swap additions: {exc}; scored without them")
     return out
 
@@ -97,10 +110,12 @@ async def score_swap_day(
     reader: Reader | None = None,
     http: httpx.AsyncClient | None = None,
     current: Sequence[MinerSeat] = (),
+    deadline: float | None = None,
 ) -> SwapResult:
     """Every entry checked, the scores by hotkey, and the swap day's section. `seats`: the subnet's UIDs at the swap
     day's last block, or how to read them (from the validator's own node, read only when the day has entries).
-    `current`: the UIDs now, so a miner whose hotkey was swapped since can still sign additions with its new one."""
+    `current`: the UIDs now, so a miner whose hotkey was swapped since can still sign additions with its new one.
+    `deadline` (`time.monotonic()`): entries left when it passes are recorded as not read."""
     entries = list(inputs.entries)
     notes, errors = list(inputs.notes), list(inputs.errors)
     if inputs.dep is None:
@@ -120,9 +135,10 @@ async def score_swap_day(
                 added, dropped = parse_additions(inputs.additions_doc, day, registered, cutoff_ms, same_seat=same_seat)
                 entries.extend(added)
                 notes.extend(dropped)
-            except ValueError as exc:
-                errors.append(f"swap additions: {exc}")
-        trades, details, read_errors = await check_day(Checker(inputs.dep, chain_reader, params, day), entries, seats)
+            except Exception as exc:  # noqa: BLE001 - the additions are dropped, the list is still scored
+                errors.append(f"swap additions: {type(exc).__name__}: {exc}"[:500])
+        checker = Checker(inputs.dep, chain_reader, params, day)
+        trades, details, read_errors = await check_day(checker, entries, seats, deadline)
     finally:
         if own and isinstance(chain_reader, ChainReader):
             await chain_reader.aclose()

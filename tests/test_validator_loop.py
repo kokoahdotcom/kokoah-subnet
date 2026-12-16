@@ -105,6 +105,7 @@ class _FakeChain:
         self.rate_limit = 100
         self.block_times: dict[int, datetime] = {}  # set by a test; others are 12 s a block back from now
         self.neurons_at: dict[int, list[_Neuron]] = {}  # the subnet at an earlier block, when a test sets it
+        self.genesis = "0x8f9cf856bf558a14440e75569c9e58594757048d7b3a84b5d25f6bd978263105"  # the test network's
         self.block_info_fails = False
         self.last_step: int | None = None  # the chain's last epoch block (None: an older client without it)
         self.neurons = [
@@ -117,6 +118,10 @@ class _FakeChain:
 
     async def weights_rate_limit(self, netuid: int, block: int | None = None) -> int:
         return self.rate_limit
+
+    async def _block_hash(self, block: int | None) -> str:
+        assert block == 0
+        return self.genesis
 
     async def block_info(self, block: int | None = None) -> Any:
         if self.block_info_fails:
@@ -2685,7 +2690,14 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
         return SwapInputs(dep=None)
 
     async def score(
-        inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None, current: Any = ()
+        inputs: Any,
+        day: str,
+        seats: Any,
+        params: Any,
+        reader: Any = None,
+        http: Any = None,
+        current: Any = (),
+        deadline: Any = None,
     ) -> SwapResult:
         assert HK_A in {s.hotkey for s in await seats()}  # the subnet at the day's last block
         return SwapResult({HK_A: 30.0}, {"deployed": True, "trades": []}, [])
@@ -2726,7 +2738,14 @@ def _swap_stand_ins(monkeypatch: pytest.MonkeyPatch, scores: dict[str, float]) -
         return SwapInputs(dep=None)
 
     async def score(
-        inputs: Any, day: str, seats: Any, params: Any, reader: Any = None, http: Any = None, current: Any = ()
+        inputs: Any,
+        day: str,
+        seats: Any,
+        params: Any,
+        reader: Any = None,
+        http: Any = None,
+        current: Any = (),
+        deadline: Any = None,
     ) -> SwapResult:
         await seats()
         return SwapResult(dict(scores), {"deployed": True, "trades": [], "scores": scores}, [])
@@ -2775,6 +2794,34 @@ async def test_without_the_swap_days_own_tao_candles_the_swap_pool_pays_nothing(
     swap_start_block = chain._block - (now - swap_start / 1000) / 12
     assert len(blocks) == DEFAULT.price_samples
     assert all(swap_start_block - 400 <= b <= swap_start_block + 7_200 + 400 for b in blocks)  # the swap day's own
+
+
+async def test_a_node_without_the_swap_days_state_pays_no_swap_pool_and_never_holds_the_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The swap day's price samples reach up to 49 h back, older than any read of the traders' part: a node that
+    keeps less state pays no swap pool that day (recorded), and the traders' day is scored at its hour."""
+    from kokoah_subnet.validator import collect as C
+
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    real = C.price_samples  # type: ignore[attr-defined]
+
+    async def pruned(client: Any, netuid: int, blocks: Any) -> Any:
+        if min(blocks) < chain._block - (now - DAY_MS / 1000) / 12:  # the swap day's: past what this node keeps
+            raise RuntimeError("State already discarded")
+        return await real(client, netuid, blocks)
+
+    monkeypatch.setattr(C, "price_samples", pruned)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    now = datetime.now(tz=UTC).timestamp()
+    chain._block = 20_000 + int((now - DAY_MS / 1000) / 12)
+    try:
+        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
+    finally:
+        await hl.close()
+    assert result.allocation.swap_pool == 0.0 and sum(result.allocation.volume_pays.values()) > 0
+    rows = [r["message"] for r in store.execute_sql("select message from errors where stage = 'swap'")]
+    assert any(m.startswith(f"no price samples of {PREV}") and "State already discarded" in m for m in rows)
 
 
 async def test_the_start_day_itself_pays_no_swaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2826,9 +2873,148 @@ async def test_a_missing_swap_list_is_recorded_and_the_day_scored(tmp_path: Path
         await hl.close()
         await swap_http.aclose()
     assert result.allocation.swap_pool == 0.0 and sum(result.allocation.volume_pays.values()) > 0
+    assert not store.execute_sql("select message from errors where stage = 'swap'")  # not published: no fault here
+    swap = json.loads(store.day(DAY) or "{}")["swap"]
+    notes = swap["notes"]
+    assert swap["day"] == PREV and any(m.startswith("swap list:") for m in notes)
+    assert any(m.startswith("swap additions:") for m in notes)
+
+
+@pytest.mark.parametrize("answer", ["404", "503", "refused", "timeout", "html", "junk", "undeployed"])
+async def test_with_no_swap_service_the_traders_are_paid_exactly_as_today(
+    tmp_path: Path, answer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The swap track on before Kokoah Swap's list and the subnet's additions exist (or with no deployment at all):
+    the day is scored at its hour with exactly the weights of the track off, and the swap pool pays nothing."""
+    from kokoah_subnet.validator import swap as S
+
+    monkeypatch.setattr(S, "FETCH_PAUSE_S", 0.0)
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if answer == "refused":
+            raise httpx.ConnectError("connection refused", request=request)
+        if answer == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if answer == "html":
+            return httpx.Response(200, text="<html><body>bad gateway</body></html>")
+        if answer == "junk":
+            return httpx.Response(200, json={"version": 99, "trades": "none"})
+        return httpx.Response(int(answer))
+
+    dep = tmp_path / "dep.json"
+    results = []
+    for name, params in (("off", DEFAULT), ("on", replace(DEFAULT, swap_from=PREV))):
+        (tmp_path / name).mkdir()
+        cfg, store, hl, chain, _, _ = _setup(tmp_path / name)
+        deployment = {
+            "list_url": "https://swap.example/{day}.json",
+            "additions_url": "https://service.example/swap/additions/{day}",
+            "bittensor": {"rpc": ["https://bt.example"], "pay_in": "0x" + "a1" * 20},
+            "chains": {},
+        }
+        dep.write_text(json.dumps({cfg.network: None} if answer == "undeployed" else deployment))
+        cfg = replace(cfg, swap_deployment=str(dep))
+        store.set_meta(f"day_end_block:{PREV}", "9000")  # the fake chain's blocks are stamped from now
+        swap_http = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        try:
+            results.append((await collect_and_score(cfg, DAY, store, hl, chain, params, swap_http=swap_http), store))
+        finally:
+            await hl.close()
+            await swap_http.aclose()
+    (off, _), (on, store) = results
+    assert on.weights(BURN) == off.weights(BURN) and on.allocation == off.allocation
+    assert on.allocation.swap_pool == 0.0 and sum(on.allocation.volume_pays.values()) > 0
     rows = [r["message"] for r in store.execute_sql("select message from errors where stage = 'swap'")]
-    assert any(m.startswith("swap list:") for m in rows) and any(m.startswith("swap additions:") for m in rows)
-    assert json.loads(store.day(DAY) or "{}")["swap"]["day"] == PREV
+    swap = json.loads(store.day(DAY) or "{}")["swap"]
+    if answer in ("undeployed", "404"):  # nothing deployed, or nothing published yet: notes in the day, no error
+        assert not rows and swap["deployed"] is (answer == "404")
+        assert answer == "undeployed" or any(m.startswith("swap list:") for m in swap["notes"])
+    else:
+        assert any(m.startswith("swap list:") for m in rows) and any(m.startswith("swap additions:") for m in rows)
+        assert swap["deployed"] is True and swap["list_entries"] == 0 and swap["scores"] == {}
+
+
+async def test_no_failure_of_the_swap_side_fails_the_traders_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever breaks on the swap side (here a document nested past Python's limit) is recorded, the swap pool pays
+    nothing, and the traders are paid exactly as with the track off."""
+    from kokoah_subnet.validator import collect as C
+
+    async def broken(network: str, path: str, day: str, http: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    results = []
+    for name, params in (("off", DEFAULT), ("on", replace(DEFAULT, swap_from=PREV))):
+        (tmp_path / name).mkdir()
+        cfg, store, hl, chain, _, _ = _setup(tmp_path / name)
+        monkeypatch.setattr(C, "fetch_swap_inputs", broken)
+        try:
+            results.append((await collect_and_score(cfg, DAY, store, hl, chain, params), store))
+        finally:
+            await hl.close()
+    (off, _), (on, store) = results
+    assert on.weights(BURN) == off.weights(BURN) and on.allocation == off.allocation
+    rows = [r["message"] for r in store.execute_sql("select message from errors where stage = 'swap'")]
+    assert rows == [f"the swap side of {PREV} failed: RecursionError: maximum recursion depth exceeded"]
+
+
+async def test_the_validators_own_node_failing_the_swap_side_makes_the_day_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The seats at the swap day's end come from the validator's own node, as the traders' reads do: when it fails,
+    the day is tried again later rather than scored without them."""
+    from kokoah_subnet.validator import collect as C
+
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+
+    async def no_node(client: Any, store: Any, day: str, head: int) -> int:
+        raise RuntimeError("node gone")
+
+    monkeypatch.setattr(C, "day_end_block", no_node)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    try:
+        with pytest.raises(C.SwapNodeError, match="node gone"):
+            await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
+    finally:
+        await hl.close()
+    assert store.day(DAY) is None
+
+
+@pytest.mark.parametrize(
+    ("genesis", "network"),
+    [
+        ("0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03", "finney"),
+        ("0x8f9cf856bf558a14440e75569c9e58594757048d7b3a84b5d25f6bd978263105", "test"),
+        ("0x" + "00" * 32, ""),
+        ("no read", ""),
+        ("node down", ""),
+    ],
+)
+async def test_a_validator_on_an_endpoint_url_finds_its_swap_deployment_by_genesis(
+    tmp_path: Path, genesis: str, network: str
+) -> None:
+    from kokoah_subnet.validator.collect import SwapNodeError, swap_network
+
+    cfg, _, hl, chain, _, _ = _setup(tmp_path)
+    await hl.close()
+    cfg = replace(cfg, network="ws://127.0.0.1:9944")
+    assert await swap_network(replace(cfg, network="finney"), chain) == ("finney", "")
+    if genesis == "node down":  # the validator's own node: the day waits
+
+        async def gone(block: int | None) -> str:
+            raise ConnectionError("no answer")
+
+        chain._block_hash = gone  # type: ignore[method-assign]
+        with pytest.raises(SwapNodeError, match="no answer"):
+            await swap_network(cfg, chain)
+        return
+    if genesis == "no read":
+        chain._block_hash = None  # type: ignore[assignment,method-assign]
+    else:
+        chain.genesis = genesis
+    got, why = await swap_network(cfg, chain)
+    assert got == network and bool(why) == (not network)  # never silently without a deployment
 
 
 async def test_a_hotkey_swapped_after_the_day_keeps_its_swap_pay(

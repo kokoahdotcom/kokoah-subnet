@@ -10,8 +10,8 @@ subnet's service, signed by its hotkey. Every entry, wherever it came from, is c
 - both locks are under the trade's hash, the claim and the delivery are of those very locks;
 - the filler is the one paid (pay-in: the payee of the customer's lock, and the locker on Bittensor; cash-out: the
   payer of its own lock, whose coldkey receives the customer's TAO or alpha), and the customer locked first;
-- both locks are in the day (a lock, and the one fee it paid, can count on one day only), and both legs completed
-  within `swap_settle_hours` after it;
+- the outside lock (the one that paid the fee) is in the day, so a trade and its fee count on one day only, and
+  both legs completed within `swap_settle_hours` after the day;
 - the full fee was paid, the coin is one validators price, and the fill is within `swap_max_spread_bps` of the pool.
   On a chain whose trades also pay their filler a network fee (Tron's energy), the customer paid it on purpose: it is
   added back when the fill is judged, as the trade recorded it and never above the deployment's most for that kind of
@@ -23,15 +23,21 @@ coldkey is the filler's mapped account (`blake2_256("evm:" ‖ address)`), on it
 fill's Bittensor lock. No past-block state is read on the outside chains: a coin's price at its lock comes from the
 feed's recorded rounds, read at the latest block. Past-block reads are Bittensor's only: the pool and the chain's
 TAO/USD price at the customer's lock.
+
+The work is bounded: every read has a deadline and a size limit (`evm.py`), a miner's additions stop being read
+after `MAX_FAILED_ADDED` of them fail, and entries past the swap side's time budget are recorded as not read, so a
+slow endpoint or a flood of junk entries can cost the swap pool, never the traders' day.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
 import struct
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -60,16 +66,26 @@ GAMMA_PRECOMPILE = "0x0000000000000000000000000000000000000814"
 # TAO, the latest feed, the block it was fed at)
 TAO_USD_KEY = "0x658faa385070e074c85bf6b568cf0555bea0656f32d46efc56c6d58db0c9a610"
 LIST_VERSION = 1
-MAX_LIST_TRADES = 100_000
+MAX_LIST_TRADES = 20_000
+MAX_DOC_BYTES = 16_000_000  # a list or additions document larger than this is not read
+FETCH_ATTEMPTS = 3  # a list or additions fetch that fails (not a 404) is tried again, this many times in all
+FETCH_PAUSE_S = 10.0
+FETCH_TIMEOUT_S = 60.0  # the whole fetch of one document, each attempt
+MAX_FAILED_ADDED = 3  # a miner's additions stop being read after this many of its entries fail their checks
 MAX_ADDITION_TRADES = 20  # per signed addition
 MAX_ADDITIONS = 5  # per hotkey and day: the earliest signed count
 ENTRY_KEYS = ("id", "filler", "chain", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx")
 NETWORK_FEE = "network_fee"  # optional, after the seven: a trade's network fee on a chain with one (Tron)
 NETWORK_FEE_RE = re.compile(r"[0-9]{1,30}")  # whole base units of the trade's coin (matched whole)
-CHAIN_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+CHAIN_RE = re.compile(r"[a-z0-9_-]{1,32}")  # each pattern is matched whole (fullmatch)
 MAX_FEED_PHASES = 4  # a feed's current phase and up to three before it
-HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
-ADDRESS_RE = re.compile(r"^0x[0-9a-f]{40}$")
+HASH_RE = re.compile(r"0x[0-9a-f]{64}")
+ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
+# the chain a validator's node serves, by its genesis block, for a validator that runs on an endpoint URL
+GENESIS = {
+    "0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03": "finney",
+    "0x8f9cf856bf558a14440e75569c9e58594757048d7b3a84b5d25f6bd978263105": "test",
+}
 
 
 def _topic(signature: str) -> str:
@@ -135,7 +151,7 @@ class SwapDeployment:
 
 def _addr(value: Any, what: str) -> str:
     text = str(value).lower()
-    if not ADDRESS_RE.match(text):
+    if not ADDRESS_RE.fullmatch(text):
         raise ValueError(f"{what}: not an address: {value!r}")
     return text
 
@@ -147,10 +163,24 @@ def _urls(value: Any, what: str) -> tuple[str, ...]:
     return urls
 
 
+def _template(value: Any, what: str, required: bool = True) -> str:
+    """A URL with `{day}`, which every validator fills the same way."""
+    text = str(value or "")
+    if not text and not required:
+        return ""
+    try:
+        filled = text.format(day="2000-01-01")
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ValueError(f"{what}: not a URL template with {{day}}: {exc}") from None
+    if "{day}" not in text or not filled.startswith(("https://", "http://")):
+        raise ValueError(f"{what}: give an http(s) URL with {{day}}")
+    return text
+
+
 def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
     chains: dict[str, OutsideChain] = {}
     for name, c in raw["chains"].items():
-        if not CHAIN_RE.match(name):
+        if not CHAIN_RE.fullmatch(name):
             raise ValueError(f"{name!r}: a chain name is lowercase letters, digits, - and _")
         feeds: dict[str, str] = {}
         feed_age: dict[str, int] = {}
@@ -187,8 +217,8 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
         )
     bt = raw["bittensor"]
     return SwapDeployment(
-        list_url=str(raw["list_url"]),
-        additions_url=str(raw.get("additions_url", "")),
+        list_url=_template(raw["list_url"], "list_url"),
+        additions_url=_template(raw.get("additions_url"), "additions_url", required=False),
         bittensor_rpc=_urls(bt["rpc"], "bittensor rpc"),
         pay_in=_addr(bt["pay_in"], "bittensor pay_in"),
         pay_in_block=int(bt.get("deployed_block", 0)),
@@ -247,11 +277,11 @@ def parse_entry(raw: Any, source: str) -> Entry:
     fields = {k: str(raw.get(k, "")).lower() for k in ("id", "filler", "lock_tx", "claim_tx")}
     fields |= {k: str(raw.get(k, "")).lower() for k in ("bittensor_lock_tx", "bittensor_deliver_tx")}
     for k in ("id", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx"):
-        if not HASH_RE.match(fields[k]):
+        if not HASH_RE.fullmatch(fields[k]):
             raise ValueError(f"{k} is not a 32-byte hex value")
-    if not ADDRESS_RE.match(fields["filler"]):
+    if not ADDRESS_RE.fullmatch(fields["filler"]):
         raise ValueError("filler is not an address")
-    if not CHAIN_RE.match(str(raw.get("chain", ""))):
+    if not CHAIN_RE.fullmatch(str(raw.get("chain", ""))):
         raise ValueError("chain is not a chain name")
     fee = raw.get(NETWORK_FEE)
     if fee is not None and (isinstance(fee, bool) or not NETWORK_FEE_RE.fullmatch(str(fee))):
@@ -318,6 +348,7 @@ def parse_additions(
     known = dict(registered)
     signed: list[tuple[int, str, list[Any]]] = []
     dropped: list[str] = []
+    messages: set[str] = set()
     for i, a in enumerate(doc["additions"]):
         try:
             hotkey, time_ms, trades = str(a["hotkey"]), int(a["time_ms"]), a["trades"]
@@ -327,11 +358,15 @@ def parse_additions(
                 raise ValueError("hotkey not registered")
             if time_ms > cutoff_ms:
                 raise ValueError("signed after the day closed")
-            if not verify(addition_message(day, hotkey, trades, time_ms), str(a["signature"]), hotkey):
+            message = addition_message(day, hotkey, trades, time_ms)
+            if message in messages:  # the same signed addition again (a signature has several spellings)
+                raise ValueError("a repeat of an earlier addition")
+            if not verify(message, str(a["signature"]), hotkey):
                 raise ValueError("not signed by the hotkey")
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            dropped.append(f"addition {i}: {exc}")
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            dropped.append(f"addition {i}: {type(exc).__name__ if isinstance(exc, RecursionError) else exc}")
             continue
+        messages.add(message)
         signed.append((time_ms, hotkey, trades))
     entries: list[Entry] = []
     count: dict[str, int] = {}
@@ -364,7 +399,9 @@ class Reader(Protocol):
     async def tao_usd(self, block: int) -> tuple[int, int] | None: ...
 
 
-DOWN_AFTER = 3  # reads in a row without any answer from a chain before it is not asked again in the run
+DOWN_AFTER = 3  # reads in a row without any answer from a chain before it is not asked again for a while
+DOWN_FOR_S = 1800.0  # how long a chain that stopped answering is not asked (asking it costs minutes of retries)
+CACHE_ITEMS = 5_000  # answers kept for the run (the oldest dropped first: a dropped one is only read again)
 
 
 class ChainReader:
@@ -375,9 +412,22 @@ class ChainReader:
             name: Rpc(name, c.rpc, http, min_interval_s, chain_id=c.chain_id) for name, c in dep.chains.items()
         }
         self.rpcs[BITTENSOR] = Rpc(BITTENSOR, dep.bittensor_rpc, http, min_interval_s, chain_id=dep.bittensor_chain_id)
+        # the contract whose events a receipt is read for, by chain: a kept receipt keeps only those logs
+        self._contracts = {name: c.escrow for name, c in dep.chains.items()} | {BITTENSOR: dep.pay_in}
         self._cache: dict[tuple[Any, ...], Any] = {}
-        self.down: dict[str, str] = {}  # a chain whose endpoints stopped answering: not asked again in this run
+        self.down: dict[str, str] = {}  # a chain whose endpoints stopped answering: not asked for `DOWN_FOR_S`
+        self._down_at: dict[str, float] = {}
         self._silent: dict[str, int] = {}  # reads in a row that no endpoint of the chain answered
+
+    def _keep(self, key: tuple[Any, ...], value: Any) -> None:
+        self._cache[key] = value
+        while len(self._cache) > CACHE_ITEMS:
+            del self._cache[next(iter(self._cache))]
+
+    def forget_down(self) -> None:
+        """Ask every chain again (the end of a run re-reads what could not be read)."""
+        self.down.clear()
+        self._silent.clear()
 
     async def aclose(self) -> None:
         for r in self.rpcs.values():
@@ -393,14 +443,16 @@ class ChainReader:
         `DOWN_AFTER` reads in a row that no endpoint answered at all (a limit or an error answer never counts), so an
         outage costs a few reads' retries, not every entry's."""
         rpc = self._rpc(chain)
-        if chain in self.down:
+        if chain in self.down and time.monotonic() - self._down_at.get(chain, 0.0) < DOWN_FOR_S:
             raise ReadError(f"{chain} unreachable in this run: {self.down[chain][:200]}")
+        self.down.pop(chain, None)
         try:
             out = await rpc.call(method, params, **kw)
         except Unreachable as exc:
             self._silent[chain] = self._silent.get(chain, 0) + 1
             if self._silent[chain] >= DOWN_AFTER:
                 self.down[chain] = str(exc)
+                self._down_at[chain] = time.monotonic()
             raise
         except Exception:  # an answer, even a refusal (Reverted) or a limit: the chain is there
             self._silent[chain] = 0
@@ -414,7 +466,11 @@ class ChainReader:
             r = await self._call(chain, "eth_getTransactionReceipt", [tx], confirm_null=True, valid=_receipt_ok)
             if r is None:
                 return None  # not kept: it may still come
-            self._cache[key] = r
+            contract = self._contracts.get(chain, "")
+            r = {k: r[k] for k in ("status", "blockNumber", "blockHash", "transactionHash") if k in r} | {
+                "logs": [lg for lg in r["logs"] if str(lg.get("address", "")).lower() == contract]
+            }  # only what the checks read
+            self._keep(key, r)
         return self._cache[key]  # type: ignore[no-any-return]
 
     async def block(self, chain: str, number: int | str) -> dict[str, Any]:
@@ -426,7 +482,7 @@ class ChainReader:
         if not isinstance(b, dict):
             raise ReadError(f"{chain}: no block {number}")
         if isinstance(number, int):
-            self._cache[key] = b
+            self._keep(key, b)
         return b
 
     async def call(self, chain: str, to: str, data: str, block: int | str = "latest") -> str:
@@ -438,7 +494,7 @@ class ChainReader:
         if not isinstance(out, str):
             raise ReadError(f"{chain}: eth_call to {to} gave no data")
         if isinstance(block, int):
-            self._cache[key] = out
+            self._keep(key, out)
         return out
 
     async def tao_usd(self, block: int) -> tuple[int, int] | None:
@@ -454,10 +510,10 @@ class ChainReader:
             except ValueError as exc:
                 raise ReadError(f"bittensor: a malformed TAO/USD value at block {block}") from exc
             if len(value) < 24:
-                self._cache[key] = None  # never fed (or another layout): no price
+                self._keep(key, None)  # never fed (or another layout): no price
             else:
                 accepted, _feed, fed_at = struct.unpack("<QQQ", value[:24])
-                self._cache[key] = (accepted, fed_at) if accepted else None
+                self._keep(key, (accepted, fed_at) if accepted else None)
         return self._cache[key]  # type: ignore[no-any-return]
 
 
@@ -916,47 +972,142 @@ async def check_day(
     checker: Checker,
     entries: Sequence[Entry],
     seats: Sequence[MinerSeat],
+    deadline: float | None = None,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
-    """Every entry checked, in order (the list's first, then the miners' additions): the first entry of a trade that
-    passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as already
-    counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the endpoints'
-    retries) scores nothing and is recorded: the swap side never holds the day."""
-    trades: list[SwapTrade] = []
-    details: list[dict[str, Any]] = []
-    errors: list[str] = []
-    seen: set[str] = set()
-    failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
-    outcome: dict[tuple[tuple[str, str], ...], str | None] = {}  # an entry's fields -> its first copy's reason
-    for e in entries:
-        key = tuple(sorted(e.as_dict().items()))
-        if key in outcome:  # the same chain answers as its first copy: counted already, or failed alike
-            reason = outcome[key] or "already counted"
-            trades.append(_zero(e, reason))
-            details.append({"source": e.source, **e.as_dict(), "reason": reason})
-            continue
+    """Every entry checked, then settled in order (the list's first, then the miners' additions): the first entry of
+    a trade that passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as
+    already counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the
+    endpoints' retries) is read once more at the end, then scores nothing and is recorded: the swap side never holds
+    the day. The work is bounded: a miner's additions stop being read once `MAX_FAILED_ADDED` of them failed their
+    checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read.
+
+    The result is settled from the final answers, in entry order, after every read: a read that failed once and
+    succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
+    succeed (in time) gets the same result."""
+    keys = [tuple(sorted(e.as_dict().items())) for e in entries]
+    first: dict[tuple[tuple[str, str], ...], int] = {}  # an entry's fields -> its first copy's index
+    results: dict[int, Checked] = {}  # each first copy read, by index
+    failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
+    cap_reason = f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks"
+
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def unreadable(c: Checked) -> bool:
+        return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
+
+    def failed(c: Checked) -> bool:  # an answer from the chains that fails a check, never a read that failed
+        return c.trade.reason is not None and not unreadable(c)
+
+    def capped(e: Entry) -> bool:
+        return e.source != "list" and failed_by.get(e.source, 0) >= MAX_FAILED_ADDED
+
+    async def read(e: Entry) -> Checked:
         try:
-            c = await checker.check(e, seats)
+            return await checker.check(e, seats)
         except ReadError as exc:
-            if str(exc) not in failures:
-                failures.add(str(exc))
-                errors.append(f"{e.trade_id}: unreadable: {exc}")
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason
-        if c.trade.reason is None and any(i in seen for i in c.ids):
-            c.trade = _zero(e, "already counted")
-            c.detail["reason"] = "already counted"
-        elif c.trade.reason is None:
-            seen.update(c.ids)
-        outcome[key] = c.trade.reason
-        trades.append(c.trade)
-        details.append(c.detail)
+            return c
+
+    # reading: a failed check is final, so the count of a miner's failures here never exceeds the settled one (an
+    # entry not read here for the cap is capped when settled too)
+    for i, e in enumerate(entries):
+        if keys[i] in first:
+            continue
+        first[keys[i]] = i
+        if capped(e) or out_of_time():
+            continue
+        results[i] = got = await read(e)
+        if failed(got) and e.source != "list":
+            failed_by[e.source] = failed_by.get(e.source, 0) + 1
+    again = sorted(i for i, c in results.items() if unreadable(c))
+    if again:  # once more, every chain asked again: a short outage during the run costs nothing
+        forget = getattr(checker.reader, "forget_down", None)
+        if callable(forget):
+            forget()
+        for i in again:
+            if out_of_time():
+                break
+            results[i] = await read(entries[i])
+
+    # settling, in entry order, from the final answers
+    trades: list[SwapTrade] = []
+    details: list[dict[str, Any]] = []
+    settled: list[str | None] = []
+    seen: set[str] = set()
+    failed_by.clear()
+    errors: list[str] = []
+    failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
+    late = 0
+    for i, e in enumerate(entries):
+        j = first[keys[i]]
+        c = results.get(i)
+        if j != i:  # the same chain answers as its first copy: counted already, or failed alike
+            reason = settled[j] or "already counted"
+        elif capped(e):
+            reason = cap_reason
+        elif c is None:
+            late += 1
+            reason = "not read: the swap side's time ran out"
+        else:
+            reason = None
+        if reason is not None:
+            t, d = _zero(e, reason), {"source": e.source, **e.as_dict(), "reason": reason}
+        else:
+            assert c is not None
+            if failed(c) and e.source != "list":
+                failed_by[e.source] = failed_by.get(e.source, 0) + 1
+            if c.trade.reason is None and any(x in seen for x in c.ids):
+                c.trade = _zero(e, "already counted")
+                c.detail["reason"] = "already counted"
+            elif c.trade.reason is None:
+                seen.update(c.ids)
+            elif unreadable(c) and c.trade.reason not in failures:
+                failures.add(c.trade.reason)
+                errors.append(f"{e.trade_id}: {c.trade.reason}")
+            t, d = c.trade, c.detail
+        settled.append(t.reason)
+        trades.append(t)
+        details.append(d)
+    if late:
+        errors.append(f"the swap side's time ran out: {late} entries not read")
     return trades, details, errors
 
 
+async def _get_capped(http: httpx.AsyncClient, url: str) -> tuple[int, bytes]:
+    async with http.stream("GET", url, timeout=30) as r:
+        size, chunks = 0, []
+        async for chunk in r.aiter_bytes():
+            size += len(chunk)
+            if size > MAX_DOC_BYTES:
+                raise ValueError(f"over {MAX_DOC_BYTES} bytes: {url}")
+            chunks.append(chunk)
+        return r.status_code, b"".join(chunks)
+
+
 async def fetch_json(http: httpx.AsyncClient, url: str) -> tuple[Any, str]:
-    """A published document and its sha256; NotPublished when it is not there (yet)."""
-    r = await http.get(url, timeout=30)
-    if r.status_code == 404:
-        raise NotPublished(f"not published: {url}")
-    r.raise_for_status()
-    return r.json(), hashlib.sha256(r.content).hexdigest()
+    """A published document and its sha256; NotPublished when it is not there (404). A fetch that gets no answer, a
+    limit or a server error, or passes its deadline, is tried `FETCH_ATTEMPTS` times in all, `FETCH_PAUSE_S` apart,
+    then is a ValueError; so is a document over `MAX_DOC_BYTES`, or one that is not JSON."""
+    last = ""
+    for attempt in range(FETCH_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(FETCH_PAUSE_S)
+        try:
+            status, content = await asyncio.wait_for(_get_capped(http, url), FETCH_TIMEOUT_S)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            last = f"{type(exc).__name__}: {exc}"[:200]
+            continue
+        if status == 404:
+            raise NotPublished(f"not published: {url}")
+        if status == 429 or status >= 500:
+            last = f"HTTP {status}"
+            continue
+        if status != 200:
+            raise ValueError(f"HTTP {status}: {url}")
+        try:
+            return json.loads(content), hashlib.sha256(content).hexdigest()
+        except (ValueError, RecursionError):
+            raise ValueError(f"not JSON: {url}") from None
+    raise ValueError(f"{url}: {last}")
