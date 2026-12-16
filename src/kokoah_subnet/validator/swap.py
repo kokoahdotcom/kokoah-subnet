@@ -13,6 +13,9 @@ subnet's service, signed by its hotkey. Every entry, wherever it came from, is c
 - both locks are in the day (a lock, and the one fee it paid, can count on one day only), and both legs completed
   within `swap_settle_hours` after it;
 - the full fee was paid, the coin is one validators price, and the fill is within `swap_max_spread_bps` of the pool.
+  On a chain whose trades also pay their filler a network fee (Tron's energy), the customer paid it on purpose: it is
+  added back when the fill is judged, as the trade recorded it and never above the deployment's most for that kind of
+  trade, and a trade there without a recorded fee scores nothing.
 
 An entry that fails any check scores nothing, and each trade (its hash, and each of its two locks) counts once, so
 a wrong list or a miner's addition can never pay a fake trade or one trade twice. A fill pays the miner whose
@@ -61,6 +64,8 @@ MAX_LIST_TRADES = 100_000
 MAX_ADDITION_TRADES = 20  # per signed addition
 MAX_ADDITIONS = 5  # per hotkey and day: the earliest signed count
 ENTRY_KEYS = ("id", "filler", "chain", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx")
+NETWORK_FEE = "network_fee"  # optional, after the seven: a trade's network fee on a chain with one (Tron)
+NETWORK_FEE_RE = re.compile(r"[0-9]{1,30}")  # whole base units of the trade's coin (matched whole)
 CHAIN_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 MAX_FEED_PHASES = 4  # a feed's current phase and up to three before it
 HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
@@ -111,6 +116,9 @@ class OutsideChain:
     feeds: Mapping[str, str] = field(default_factory=dict)  # coin symbol -> Chainlink-style USD feed
     price_max_age_s: int = 3600  # a feed round older than this at the lock: no price, the trade is not scored
     feed_max_age_s: Mapping[str, int] = field(default_factory=dict)  # coin symbol -> its own feed's limit
+    # a chain whose trades also pay their filler a network fee (Tron's energy): the most added back, in USD, per kind
+    # of trade ("pay_in", "cash_out"); empty: none
+    network_fee_max_usd: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -156,6 +164,15 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
         tokens = {
             _addr(a, f"{name} token"): Token(str(t["symbol"]), int(t["decimals"])) for a, t in c["tokens"].items()
         }
+        raw_max = c.get("network_fee_max_usd") or {}
+        amounts = raw_max.values() if isinstance(raw_max, Mapping) else ()
+        if raw_max and (
+            not isinstance(raw_max, Mapping)
+            or set(raw_max) != {"pay_in", "cash_out"}
+            or not all(isinstance(v, int | float) and not isinstance(v, bool) and 0 <= v < 1e6 for v in amounts)
+        ):
+            raise ValueError(f"{name} network_fee_max_usd: give pay_in and cash_out, each a USD amount")
+        fee_max = {str(k): float(v) for k, v in raw_max.items()}
         chains[name] = OutsideChain(
             name=name,
             chain_id=int(c["chain_id"]),
@@ -166,6 +183,7 @@ def parse_deployment(raw: Mapping[str, Any]) -> SwapDeployment:
             feeds=feeds,
             price_max_age_s=int(c.get("price_max_age_s", 3600)),
             feed_max_age_s=feed_age,
+            network_fee_max_usd=fee_max,
         )
     bt = raw["bittensor"]
     return SwapDeployment(
@@ -206,9 +224,10 @@ class Entry:
     bittensor_lock_tx: str
     bittensor_deliver_tx: str
     source: str = "list"  # "list", or "miner <hotkey>"
+    network_fee: int | None = None  # on a chain with one (Tron): what the trade paid its filler, in the coin's units
 
     def as_dict(self) -> dict[str, str]:
-        return {
+        out = {
             "id": self.trade_id,
             "filler": self.filler,
             "chain": self.chain,
@@ -217,6 +236,9 @@ class Entry:
             "bittensor_lock_tx": self.bittensor_lock_tx,
             "bittensor_deliver_tx": self.bittensor_deliver_tx,
         }
+        if self.network_fee is not None:
+            out[NETWORK_FEE] = str(self.network_fee)
+        return out
 
 
 def parse_entry(raw: Any, source: str) -> Entry:
@@ -231,6 +253,9 @@ def parse_entry(raw: Any, source: str) -> Entry:
         raise ValueError("filler is not an address")
     if not CHAIN_RE.match(str(raw.get("chain", ""))):
         raise ValueError("chain is not a chain name")
+    fee = raw.get(NETWORK_FEE)
+    if fee is not None and (isinstance(fee, bool) or not NETWORK_FEE_RE.fullmatch(str(fee))):
+        raise ValueError("network_fee is not a whole number of the coin's base units")
     return Entry(
         trade_id=fields["id"],
         filler=fields["filler"],
@@ -240,6 +265,7 @@ def parse_entry(raw: Any, source: str) -> Entry:
         bittensor_lock_tx=fields["bittensor_lock_tx"],
         bittensor_deliver_tx=fields["bittensor_deliver_tx"],
         source=source,
+        network_fee=int(str(fee)) if fee is not None else None,
     )
 
 
@@ -790,6 +816,17 @@ class Checker:
             raise Unscored("the full fee was not paid")
         size = amount / 10**token.decimals * price
         net = 1 - p.swap_fee_bps / 1e4
+        # a chain whose trades also pay their filler a network fee (Tron's energy): the customer paid it on purpose,
+        # so it is added back when the fill is judged (a pay-in's money less it, a sale's payout with it), as the trade
+        # recorded it and never above the deployment's most for that kind of trade
+        network_fee_usd = 0.0
+        if chain.network_fee_max_usd:
+            if e.network_fee is None:
+                raise Unscored(f"no network fee recorded for this {chain.name} trade")
+            network_fee_usd = min(
+                e.network_fee / 10**token.decimals * price, chain.network_fee_max_usd.get(trade_kind, 0.0)
+            )
+            detail["network_fee_usd"] = round(network_fee_usd, 6)
         # what the customer got against the pool after the fee
         if trade_kind == "pay_in":
             if paid_in_tao:  # the delivered amount is TAO, not the alpha the customer bought
@@ -798,7 +835,10 @@ class Checker:
             tao_usd = await self.tao_usd(ref_block)
             if tao_usd is None:
                 raise Unscored("no fresh TAO/USD on Bittensor at the customer's lock")
-            net_rao = int(size * net / tao_usd * 1e9)
+            paid_usd = size * net - network_fee_usd
+            if paid_usd <= 0:
+                raise Unscored("the network fee is the whole trade")
+            net_rao = int(paid_usd / tao_usd * 1e9)
             if kind == "tao" or (plain and kind == "tao_to_gamma"):
                 ref = net_rao
             elif kind == "alpha" or (plain and kind == "alpha_to_gamma"):
@@ -817,7 +857,7 @@ class Checker:
                 else int((await self.sim(*SIM_ALPHA_FOR_TAO, (int(netuid), int(bt_amount)), ref_block))[0])
             )
             pool_usd = rao / 1e9 * tao_usd * net
-            got_usd = to_payee / 10**token.decimals * price
+            got_usd = to_payee / 10**token.decimals * price + network_fee_usd
             improvement = got_usd / pool_usd - 1 if pool_usd > 0 else -1.0
         seat = seat_for(e.filler, bt.block, seats)
         trade = SwapTrade(

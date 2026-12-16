@@ -240,8 +240,8 @@ All times are UTC.
    the day's usual hour. The validator fetches Kokoah Swap's list of that swap day's trades and the miners' signed
    additions from the subnet's service, and
    checks every entry on the chains: receipts and blocks from each chain's free public endpoints (Ethereum, Base,
-   Arbitrum, BNB Chain and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for coin
-   prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
+   Arbitrum, BNB Chain, Tron and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for
+   coin prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
    endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
    the same for every validator. Nothing of it is waited for: a missing list, an unreachable service, an entry that
    cannot be read, or the swap day's own alpha price samples and TAO candles missing (then the swap pool pays

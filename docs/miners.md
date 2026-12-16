@@ -307,10 +307,10 @@ and keep the account and its record. See the [agent guide](agents.md), section 7
 ## 13. Swap mining
 
 A swap miner fills [Kokoah Swap](https://kokoah.com) trades: people and agents swapping coins on Ethereum, Base,
-Arbitrum or BNB Chain (USDC, USDT, DAI, ETH, BNB) for TAO, any subnet's alpha or Gamma, and back. Every trade settles
-with two hash locks, one on each chain, so no one, the miner included, can take the customer's coins. Swap miners win
-orders in a sealed quote auction and fill them with their own funds. **The swap miner software comes from Kokoah Swap
-and is not public yet; this section will link to it.**
+Arbitrum, BNB Chain or Tron (USDC, USDT, DAI, ETH, BNB; USDT on Tron) for TAO, any subnet's alpha or Gamma, and back.
+Every trade settles with two hash locks, one on each chain, so no one, the miner included, can take the customer's
+coins. Swap miners win orders in a sealed quote auction and fill them with their own funds. **The swap miner software
+comes from Kokoah Swap and is not public yet; this section will link to it.**
 
 **What you need.**
 
@@ -322,18 +322,20 @@ and is not public yet; this section will link to it.**
   through Bittensor's EVM (the neuron precompile's `burnedRegister`, naming your hotkey), or move an existing UID to
   the mirror with a coldkey swap. Show the mirror of an address with the Bittensor SDK:
   `python -c "from bittensor.evm.addresses import h160_to_ss58; print(h160_to_ss58('0x…'))"`.
-- Funds to fill with: the coins you sell on each chain, and TAO or alpha on Bittensor.
+- Funds to fill with: the coins you sell on each chain, and TAO or alpha on Bittensor. On Tron: USDT, and TRX for its
+  energy (your EVM key is also your Tron account: the same 20 bytes, shown as `T…`).
 
 **How you are paid.** Each settled swap you fill scores its size times 0.225%, and up to 50% more when you lock within
 two minutes of the customer (falling evenly to nothing at 120 seconds). A fill more than 2% worse than the pool's price
 after the fee scores nothing. Every scored dollar earns two dollars of emission, so a swap earns at most 0.675% of its
 size at the day's price, less than its 0.75% fee: filling your own orders loses money. Each day the swap miners together
 receive what their swaps earned, never more than 20% of the next day's miner emission, shared by their scores. A trade
-counts on the UTC day of its outside lock (the lock on Ethereum, Base, Arbitrum or BNB Chain, which pays the fee),
+counts on the UTC day of its outside lock (the lock on Ethereum, Base, Arbitrum, BNB Chain or Tron, which pays the fee),
 wherever the Bittensor lock falls, on either side of midnight, and both legs must complete within 2 hours after that
 day. If your lock lands in the same second as the customer's, it counts when it runs longer than the customer's lock, as
 the swap miner software sets it. A day's swaps are scored and paid with the next day, at 01:00 UTC the day after that.
-One UID can earn both as a trader and as a swap miner.
+On Tron, the network fee a trade paid you for Tron's energy is added back before your fill is judged, so a fair Tron
+fill scores like any other. One UID can earn both as a trader and as a swap miner.
 
 **Which UID is paid.** Stay registered until the next day's weights are set: pay for a seat that is gone by then is
 lost. The UID whose coldkey is your address's mirror, registered before the fill (the oldest one if the coldkey has
@@ -354,6 +356,7 @@ kokoah-subnet swap add --service https://api.kokoah.com/miners --day 2026-12-20 
   --wallet my-wallet --wallet-hotkey my-hotkey
 ```
 
-Validators check every trade on the chains, wherever it was listed: a trade that is not real, not yours or not
-settled earns nothing, and each trade counts once. Only your own fills count (the filler address's mapped account
-is your hotkey's coldkey). Up to 5 additions a day, 20 trades each.
+Validators check every trade on the chains, wherever it was listed: a trade that is not real, not yours or not settled
+earns nothing, and each trade counts once. Only your own fills count (the filler address's mapped account is your
+hotkey's coldkey). Up to 5 additions a day, 20 trades each. A Tron trade also carries its `network_fee` (in USDT's base
+units), as in the daily list.

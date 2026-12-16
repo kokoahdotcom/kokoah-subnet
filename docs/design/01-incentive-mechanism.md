@@ -14,8 +14,8 @@ by hand or with an agent, so every scored trade carries Kokoah's builder code an
 the trade). Validators read the public Hyperliquid data of the linked addresses and share the day's miner emission
 among them. Kokoah uses the fees to buy back and burn the subnet's token.
 
-Miners can also be swap miners: they fill Kokoah Swap trades (coins on Ethereum, Base, Arbitrum or BNB Chain swapped
-for TAO, alpha or Gamma, and back) with their own funds, and are rewarded for the swaps they fill.
+Miners can also be swap miners: they fill Kokoah Swap trades (coins on Ethereum, Base, Arbitrum, BNB Chain or Tron
+swapped for TAO, alpha or Gamma, and back) with their own funds, and are rewarded for the swaps they fill.
 
 ## Who can earn on a day
 

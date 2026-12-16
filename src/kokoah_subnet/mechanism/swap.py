@@ -54,11 +54,12 @@ def trade_score(t: SwapTrade, params: Params) -> float:
 
 
 def swap_scores(trades: Iterable[SwapTrade], params: Params) -> dict[str, float]:
-    """The day's score per miner hotkey; each trade id counts once (the first)."""
+    """The day's score per miner hotkey; each trade id counts once, for its first entry that passed the checks: an entry
+    that failed them (a wrong list row) never hides a valid one (a miner's addition of the same trade)."""
     seen: set[str] = set()
     out: dict[str, float] = {}
     for t in trades:
-        if t.trade_id in seen:
+        if t.reason is not None or t.trade_id in seen:
             continue
         seen.add(t.trade_id)
         s = trade_score(t, params)
