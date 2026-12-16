@@ -248,7 +248,9 @@ All times are UTC.
    entries left after the swap side's hour, anything else that fails on the swap side, or the swap day's own alpha
    price samples and TAO candles missing (then the swap pool pays nothing) are recorded as `swap` errors, and the day
    is scored with what could be read. The subnet's seats at the swap day's last block are read from the validator's
-   own node; if that read fails the day waits, as for the traders' reads. A validator whose `--network` is an
+   own node; if that read fails the day waits, as for the traders' reads. The swap day's alpha price is sampled from
+   that node up to 49 hours back: a node that keeps less state pays no swap pool that day (recorded), so give the
+   validator a node that keeps at least two days of state, or an archive node. A validator whose `--network` is an
    endpoint URL finds its network (and so the release's deployment) by the node's genesis block. The day's artifact has a `swap` section: the swap
    day, every entry, its checks and score, and the swap pool.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long

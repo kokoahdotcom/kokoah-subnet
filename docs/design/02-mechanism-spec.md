@@ -718,8 +718,8 @@ next day, when that day is scored at its usual hour (one hour after it ends, §3
 never waits for the swap side, and by then the list is long published and every leg final. The swap side runs after the
 traders' part of that day and can only add recorded errors: nothing on it fails or holds the traders' day, except the
 validator's own node failing a read the traders' part also needs (then the day is tried again later). A chain none of
-whose endpoints answers three reads in a row is not asked for 5 minutes; an entry that cannot be read is read once more
-at the end, every chain asked again. The work is bounded: every read has a deadline and a size limit (an answer over
+whose endpoints answers three reads in a row is not asked for 30 minutes; an entry that cannot be read is read once
+more at the end, every chain asked again, and only then is the day settled, in entry order, from the final answers. The work is bounded: every read has a deadline and a size limit (an answer over
 2 MB from every endpoint of a chain is an answer: the entry scores nothing), a miner's additions stop being read after
 3 of their entries fail their checks, and entries left after the swap side's hour are recorded as not read. Only final
 blocks are read. Every validator that can read every entry in time gets the same result whenever it runs; only reads

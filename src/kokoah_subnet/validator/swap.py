@@ -400,7 +400,7 @@ class Reader(Protocol):
 
 
 DOWN_AFTER = 3  # reads in a row without any answer from a chain before it is not asked again for a while
-DOWN_FOR_S = 300.0  # how long a chain that stopped answering is not asked
+DOWN_FOR_S = 1800.0  # how long a chain that stopped answering is not asked (asking it costs minutes of retries)
 CACHE_ITEMS = 5_000  # answers kept for the run (the oldest dropped first: a dropped one is only read again)
 
 
@@ -974,85 +974,102 @@ async def check_day(
     seats: Sequence[MinerSeat],
     deadline: float | None = None,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
-    """Every entry checked, in order (the list's first, then the miners' additions): the first entry of a trade that
-    passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as already
-    counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the endpoints'
-    retries) is read once more at the end, then scores nothing and is recorded: the swap side never holds the day.
-    The work is bounded: a miner's additions stop being read after `MAX_FAILED_ADDED` of them fail their checks, and
-    entries left when `deadline` (`time.monotonic()`) passes are recorded as not read."""
-    trades: list[SwapTrade] = []
-    details: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    outcome: dict[tuple[tuple[str, str], ...], str | None] = {}  # an entry's fields -> its first copy's reason
-    copies: dict[tuple[tuple[str, str], ...], list[int]] = {}  # an entry's fields -> the later exact repeats
-    unread: dict[int, str] = {}  # an entry that could not be read -> why
+    """Every entry checked, then settled in order (the list's first, then the miners' additions): the first entry of
+    a trade that passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as
+    already counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the
+    endpoints' retries) is read once more at the end, then scores nothing and is recorded: the swap side never holds
+    the day. The work is bounded: a miner's additions stop being read once `MAX_FAILED_ADDED` of them failed their
+    checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read.
+
+    The result is settled from the final answers, in entry order, after every read: a read that failed once and
+    succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
+    succeed (in time) gets the same result."""
+    keys = [tuple(sorted(e.as_dict().items())) for e in entries]
+    first: dict[tuple[tuple[str, str], ...], int] = {}  # an entry's fields -> its first copy's index
+    results: dict[int, Checked] = {}  # each first copy read, by index
     failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
-    late = 0
-
-    def zero(e: Entry, reason: str) -> tuple[SwapTrade, dict[str, Any]]:
-        return _zero(e, reason), {"source": e.source, **e.as_dict(), "reason": reason}
-
-    async def check(e: Entry) -> Checked:
-        try:
-            c = await checker.check(e, seats)
-        except ReadError as exc:
-            c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
-            c.detail["reason"] = c.trade.reason
-        if c.trade.reason is None and any(i in seen for i in c.ids):
-            c.trade = _zero(e, "already counted")
-            c.detail["reason"] = "already counted"
-        elif c.trade.reason is None:
-            seen.update(c.ids)
-        return c
+    cap_reason = f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks"
 
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
+    def unreadable(c: Checked) -> bool:
+        return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
+
+    def failed(c: Checked) -> bool:  # an answer from the chains that fails a check, never a read that failed
+        return c.trade.reason is not None and not unreadable(c)
+
+    def capped(e: Entry) -> bool:
+        return e.source != "list" and failed_by.get(e.source, 0) >= MAX_FAILED_ADDED
+
+    async def read(e: Entry) -> Checked:
+        try:
+            return await checker.check(e, seats)
+        except ReadError as exc:
+            c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
+            c.detail["reason"] = c.trade.reason
+            return c
+
+    # reading: a failed check is final, so the count of a miner's failures here never exceeds the settled one (an
+    # entry not read here for the cap is capped when settled too)
     for i, e in enumerate(entries):
-        key = tuple(sorted(e.as_dict().items()))
-        if key in outcome:  # the same chain answers as its first copy: counted already, or failed alike
-            copies[key].append(i)
-            t, d = zero(e, outcome[key] or "already counted")
-        elif e.source != "list" and failed_by.get(e.source, 0) >= MAX_FAILED_ADDED:
-            t, d = zero(e, f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks")
-        elif out_of_time():
-            late += 1
-            t, d = zero(e, "not read: the swap side's time ran out")
-        else:
-            c = await check(e)
-            reason = c.trade.reason
-            if reason is not None and reason.startswith("unreadable"):
-                unread[i] = reason
-            elif reason not in (None, "already counted") and e.source != "list":
-                failed_by[e.source] = failed_by.get(e.source, 0) + 1
-            outcome[key], copies[key] = reason, []
-            t, d = c.trade, c.detail
-        trades.append(t)
-        details.append(d)
-    if unread:  # once more, every chain asked again: a short outage during the run costs nothing
+        if keys[i] in first:
+            continue
+        first[keys[i]] = i
+        if capped(e) or out_of_time():
+            continue
+        results[i] = got = await read(e)
+        if failed(got) and e.source != "list":
+            failed_by[e.source] = failed_by.get(e.source, 0) + 1
+    again = sorted(i for i, c in results.items() if unreadable(c))
+    if again:  # once more, every chain asked again: a short outage during the run costs nothing
         forget = getattr(checker.reader, "forget_down", None)
         if callable(forget):
             forget()
-        for i in sorted(unread):
+        for i in again:
             if out_of_time():
                 break
-            e = entries[i]
-            c = await check(e)
-            key = tuple(sorted(e.as_dict().items()))
-            outcome[key] = c.trade.reason
-            trades[i], details[i] = c.trade, c.detail
-            if c.trade.reason is not None and c.trade.reason.startswith("unreadable"):
-                unread[i] = c.trade.reason
-            else:
-                del unread[i]
-            for j in copies[key]:
-                trades[j], details[j] = zero(entries[j], c.trade.reason or "already counted")
+            results[i] = await read(entries[i])
+
+    # settling, in entry order, from the final answers
+    trades: list[SwapTrade] = []
+    details: list[dict[str, Any]] = []
+    settled: list[str | None] = []
+    seen: set[str] = set()
+    failed_by.clear()
     errors: list[str] = []
     failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
-    for i, why in unread.items():
-        if why not in failures:
-            failures.add(why)
-            errors.append(f"{entries[i].trade_id}: {why}")
+    late = 0
+    for i, e in enumerate(entries):
+        j = first[keys[i]]
+        c = results.get(i)
+        if j != i:  # the same chain answers as its first copy: counted already, or failed alike
+            reason = settled[j] or "already counted"
+        elif capped(e):
+            reason = cap_reason
+        elif c is None:
+            late += 1
+            reason = "not read: the swap side's time ran out"
+        else:
+            reason = None
+        if reason is not None:
+            t, d = _zero(e, reason), {"source": e.source, **e.as_dict(), "reason": reason}
+        else:
+            assert c is not None
+            if failed(c) and e.source != "list":
+                failed_by[e.source] = failed_by.get(e.source, 0) + 1
+            if c.trade.reason is None and any(x in seen for x in c.ids):
+                c.trade = _zero(e, "already counted")
+                c.detail["reason"] = "already counted"
+            elif c.trade.reason is None:
+                seen.update(c.ids)
+            elif unreadable(c) and c.trade.reason not in failures:
+                failures.add(c.trade.reason)
+                errors.append(f"{e.trade_id}: {c.trade.reason}")
+            t, d = c.trade, c.detail
+        settled.append(t.reason)
+        trades.append(t)
+        details.append(d)
     if late:
         errors.append(f"the swap side's time ran out: {late} entries not read")
     return trades, details, errors

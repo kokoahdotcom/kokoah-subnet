@@ -1155,3 +1155,44 @@ async def test_the_days_checks_are_bounded_and_unreadable_entries_read_again_onc
     fake2.down.add("base")  # a short outage during the run: read again once at the end, every chain asked again
     trades, _, errors = await S.check_day(S.Checker(DEP, fake2, ON, DAY), [e, e], SEATS)
     assert trades[0].reason is None and trades[1].reason == "already counted" and not errors
+
+
+async def test_a_read_that_fails_once_settles_exactly_as_one_that_never_failed() -> None:
+    """Every validator whose reads all succeed gets the same result, even when one of them had to read an entry twice:
+    the cap on a miner's failed additions and which entry of a trade counts are settled in order after every read."""
+
+    class FlakyOnce(Fake):
+        def __init__(self, flaky: str) -> None:
+            super().__init__()
+            self.flaky = {flaky}
+
+        async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
+            if tx in self.flaky:
+                self.flaky.discard(tx)
+                raise ReadError(f"{chain} timed out")
+            return await super().receipt(chain, tx)
+
+        def forget_down(self) -> None:
+            self.down.clear()
+
+    def build(fake: Fake) -> list[S.Entry]:
+        global _n
+        _n = iter(range(500, 10**6))  # the same trades in every run
+        listed = trade(fake)
+        variant = replace(listed, network_fee=1, source="miner hkY")  # the same trade, added with another field
+        bad = [replace(trade(fake), lock_tx=h(950_000 + i), source="miner hkX") for i in range(3)]
+        real = replace(trade(fake), source="miner hkX")
+        return [listed, *bad, real, variant]
+
+    runs = []
+    for flaky in ("", h(950_001), "listed"):
+        fake = FlakyOnce(flaky)
+        entries = build(fake)
+        if flaky == "listed":
+            fake.flaky = {entries[0].lock_tx}
+        trades, details, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS)
+        runs.append(([t.reason for t in trades], [d["source"] for d in details if d.get("reason") is None], errors))
+    assert runs[0] == runs[1] == runs[2]
+    reasons, counted, errors = runs[0]
+    assert counted == ["list"] and reasons[5] == "already counted" and not errors  # the list's entry keeps its trade
+    assert reasons[4] is not None and reasons[4].startswith("not read: 3 of this miner's")

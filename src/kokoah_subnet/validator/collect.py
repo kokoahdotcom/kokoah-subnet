@@ -193,10 +193,13 @@ async def swap_network(cfg: ValidatorConfig, client: Any) -> tuple[str, str]:
     it is named (or a deployment file is given), else the one whose genesis block the validator's node serves."""
     if cfg.swap_deployment or cfg.network in NETWORKS:
         return cfg.network, ""
+    read = getattr(client, "_block_hash", None)  # the SDK has no public genesis read
+    if not callable(read):
+        return "", f"swap deployment: cannot tell the network of {cfg.network} (no block hash read)"
     try:
-        genesis = str(await client._block_hash(0)).lower()  # noqa: SLF001 - the SDK has no public genesis read
-    except Exception as exc:  # noqa: BLE001 - recorded: the swap side then reads nothing
-        return "", f"swap deployment: cannot tell the network of {cfg.network} ({type(exc).__name__}: {exc})"[:500]
+        genesis = str(await read(0)).lower()
+    except Exception as exc:  # the validator's own node: the day waits, as for its other reads
+        raise SwapNodeError(f"the genesis block of {cfg.network}: {type(exc).__name__}: {exc}") from exc
     if genesis not in GENESIS:
         return "", f"swap deployment: {cfg.network} serves no known network (genesis {genesis[:18]}…)"
     return GENESIS[genesis], ""
@@ -432,8 +435,9 @@ async def swap_day_price(
     blocks = day_sample_blocks(snap.block, now.timestamp(), start_ms / 1000, snap.tempo, params.price_samples)
     try:
         samples = await price_samples(client, cfg.netuid, blocks)
-    except Exception as exc:
-        raise SwapNodeError(f"the pool price of {swap_day}: {type(exc).__name__}: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - up to 49 h back, older than the traders' reads: a node that keeps
+        # less state pays no swap pool that day (recorded) rather than holding the traders' day for good
+        return 0.0, blocks, f"no price samples of {swap_day} ({type(exc).__name__}: {exc})"[:300]
     if not samples:
         return 0.0, blocks, f"no price samples of {swap_day}"
     try:

@@ -873,7 +873,10 @@ def create_app(
     def swap_day_window(day: str) -> tuple[float, float]:
         """When a day takes additions: from its start until a quarter hour before its swaps are scored (section 17)."""
         try:
-            start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
+            parsed = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC)
+            if parsed.strftime("%Y-%m-%d") != day:  # one spelling of a day, as validators read it
+                raise ValueError(day)
+            start = parsed.timestamp()
         except ValueError:
             raise HTTPException(status_code=400, detail="day is YYYY-MM-DD") from None
         return start, start + 86_400 + DEFAULT.swap_scored_after_hours * 3600 - ADDITIONS_CLOSE_EARLY_S

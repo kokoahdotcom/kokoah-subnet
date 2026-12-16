@@ -149,6 +149,12 @@ def test_a_signature_has_one_spelling_so_nobody_can_use_up_a_miners_additions(
     ]
 
 
+def test_a_day_has_one_spelling(service: TestClient, clock: Clock) -> None:
+    for day in ("2026-12-5", "2026-12-05 ", "20261220"):
+        assert service.post("/swap/additions", json={**body(clock), "day": day}).status_code == 400
+        assert service.get(f"/swap/additions/{day}").status_code in (400, 404)
+
+
 def test_only_days_the_track_counts_take_additions_and_they_close_before_validators_read(
     service: TestClient, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
