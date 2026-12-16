@@ -159,9 +159,9 @@ trader, with any balance, once at the start completes three trades worth $1,000 
 never counts. A trader can move to a new account once per 60 days and keep their pay history and smoothed skill; the
 fee credit, the qualification and the skill record's day count start again.
 
-**Swap miners.** Fill Kokoah Swap trades: people and agents swapping coins on Ethereum, Base, Arbitrum or BNB Chain
-for TAO, any subnet's alpha or Gamma, and back. Every trade settles with two hash locks, one on each chain, so no one
-holds the customer's funds. A swap miner wins orders in a sealed quote auction and fills them with its own funds,
+**Swap miners.** Fill Kokoah Swap trades: people and agents swapping coins on Ethereum, Base, Arbitrum, BNB Chain or
+Tron for TAO, any subnet's alpha or Gamma, and back. Every trade settles with two hash locks, one on each chain, so no
+one holds the customer's funds. A swap miner wins orders in a sealed quote auction and fills them with its own funds,
 from an address whose mirror account on Bittensor is the coldkey of its UID. Its software comes from Kokoah Swap.
 
 **Validators.** Run the open-source validator with a hotkey and a database. It fetches public data, challenges the
