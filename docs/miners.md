@@ -330,7 +330,10 @@ emission goes to traders.
 **How you are paid.** Each settled swap you fill scores its size times 0.225%, and up to 50% more when you lock within
 two minutes of the customer (falling evenly to nothing at 120 seconds). A fill more than 2% worse than the pool's price
 after the fee scores nothing. Every scored dollar earns two dollars of emission, so a swap earns at most 0.675% of its
-size at the day's price, less than its 0.75% fee: filling your own orders loses money. Each day the swap miners together
+size at the day's price, less than its 0.75% fee: filling your own orders loses money, and a trade whose customer is
+your own address or coldkey scores nothing. Claim the customer's lock as soon as its secret is out: Kokoah Swap marks a
+trade claimed after the claim time its plan gives (10 minutes on mainnet), and such a trade scores nothing, listed or
+added. Each day the swap miners together
 receive what their swaps earned, never more than 20% of the next day's miner emission, shared by their scores. A trade
 counts on the UTC day of its outside lock (the lock on Ethereum, Base, Arbitrum, BNB Chain or Tron, which pays the fee),
 wherever the Bittensor lock falls, on either side of midnight, and both legs must complete within 2 hours after that
