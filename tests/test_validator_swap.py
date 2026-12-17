@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -167,6 +168,8 @@ def trade(
     plain: bool = False,  # a Gamma lock delivered as plain TAO or alpha
     longer: int = 300,  # how much longer the filler's lock runs than the customer's
     network_fee: int | None = None,  # Tron's: paid to the filler on top of the fee, in the coin's base units
+    bt_customer: str | None = None,  # the customer's Bittensor side when not `customer`: a pay-in's recipient, a
+    # cash-out's locker
 ) -> S.Entry:
     k = next(_n)
     hashlock, out_id, bt_id = h(10_000 + k), h(20_000 + k), h(30_000 + k)
@@ -180,7 +183,7 @@ def trade(
         out_deadline, bt_deadline = T0 + 9999, T0 + 9999 + longer
     else:
         bt_lock_ts, out_ts = T0 + at, T0 + at + delay
-        payer, payee, locker = filler, customer, customer
+        payer, payee, locker = filler, customer, bt_customer or customer
         bt_deadline, out_deadline = T0 + 9999, T0 + 9999 + longer
     out_block = 50_000 + k
     fake.blocks["base"][out_block] = out_ts
@@ -214,7 +217,8 @@ def trade(
         fake.calls[(S.BITTENSOR, S.ALPHA_PRECOMPILE, sim, bt_block)] = "0x" + encode(["uint256"], [tao]).hex()
         got = bt_amount
     # the Bittensor lock's keys: its recipient is the customer (pay-in) or the filler (cash-out)
-    recipient = bytes.fromhex(ss58_to_pubkey(h160_to_ss58(customer if kind == "pay_in" else filler))[2:])
+    to = (bt_customer or customer) if kind == "pay_in" else filler
+    recipient = bytes.fromhex(ss58_to_pubkey(h160_to_ss58(to))[2:])
     fields = [
         out,
         3,
@@ -456,9 +460,19 @@ def test_a_seat_whose_hotkey_moved_shares_one_additions_cap() -> None:
     assert len(shared) == S.MAX_ADDITIONS * len(rows) and len(dropped) == S.MAX_ADDITIONS
 
 
-async def test_wash_trades_score_but_always_lose_money() -> None:
+@pytest.mark.parametrize("kind", ["pay_in", "cash_out"])
+async def test_a_trade_with_the_fillers_own_address_or_coldkey_scores_nothing(kind: str) -> None:
+    out = 4 if kind == "pay_in" else 3
     fake = Fake()
-    c = await check(fake, trade(fake, customer=FILLER, delay=0))
+    for e in (trade(fake, kind, out=out, customer=FILLER, delay=0), trade(fake, kind, out=out, bt_customer=FILLER)):
+        c = await check(fake, e)
+        assert c.trade.reason == "the customer is the filler" and trade_score(c.trade, ON) == 0
+    assert (await check(fake, trade(fake, kind, out=out))).trade.reason is None
+
+
+async def test_wash_trades_with_a_second_key_score_but_always_lose_money() -> None:
+    fake = Fake()
+    c = await check(fake, trade(fake, customer="0x" + "f2" * 20, delay=0))
     assert c.trade.reason is None
     score = swap_scores([c.trade], ON)
     for price in (0.5, 2.0, 50.0):  # whatever the alpha price, the emission is worth less than the fee paid
@@ -513,6 +527,37 @@ def test_the_list_format() -> None:
     with pytest.raises(ValueError):
         S.parse_list({"version": 1, "day": "2026-12-19", "trades": []}, DAY)
     assert json.loads(json.dumps(entries[0].as_dict())) == {**entry, "filler": FILLER}
+    # a late claim: only ever true, and only in the list
+    late, dropped = S.parse_list(
+        {"version": 1, "day": DAY, "trades": [{**entry, "late_claim": v} for v in (True, False, "yes", 1, None)]}, DAY
+    )
+    assert [e.late_claim for e in late] == [True] and len(dropped) == 4
+    assert late[0].as_dict()["late_claim"] == "true" and not entries[0].late_claim
+    with pytest.raises(ValueError, match="late_claim"):
+        S.parse_entry({**entry, "late_claim": True}, "miner hk")
+
+
+async def test_a_late_claim_scores_nothing_whoever_names_it() -> None:
+    fake = Fake()
+    e, other = trade(fake), trade(fake)
+    listed_late = replace(e, late_claim=True)
+    added = replace(e, source="miner hk-filler")  # the same trade, as its filler adds it
+    checker = S.Checker(DEP, fake, ON, DAY)
+    reads: list[str] = []
+    check_one = checker.check
+
+    async def counted(e: S.Entry, seats: Sequence[S.MinerSeat]) -> S.Checked:
+        reads.append(e.trade_id)
+        return await check_one(e, seats)
+
+    checker.check = counted  # type: ignore[method-assign]
+    trades, details, errors = await S.check_day(checker, [listed_late, other, added, listed_late], SEATS)
+    assert [t.reason for t in trades] == [S.LATE_CLAIM_REASON, None, S.LATE_CLAIM_REASON, S.LATE_CLAIM_REASON]
+    assert reads == [other.trade_id] and not errors and details[0]["late_claim"] == "true"
+    assert swap_scores(trades, ON) == {"hk-filler": pytest.approx(trade_score(trades[1], ON))}
+    # without the mark the same trade scores
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e, added], SEATS)
+    assert [t.reason for t in trades] == [None, "already counted"]
 
 
 # a chain whose trades also pay their filler a network fee, as Tron's do (its energy): the same chain, with the most
