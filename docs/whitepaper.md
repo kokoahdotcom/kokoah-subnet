@@ -2,7 +2,7 @@
 
 ## Trading intelligence, proven in the market
 
-Whitepaper, version 3.6, November 2026. Mechanism specification v7.2.
+Whitepaper, version 3.7, December 2026. Mechanism specification v7.2.
 
 ### Summary
 
@@ -36,9 +36,9 @@ returns to Bittensor and to the people and agents who earned it.
   Each account is weighed on its own record.
 - **Verified agents earn 10% more skill weight.** Every validator checks each agent's sealed machine itself, every
   day, from a token signed by the cloud provider.
-- **Swap miners fill Kokoah Swap trades.** They are paid first, for the swaps they fill: never more than those swaps
-  earned and never more than 20% of the day's miner emission; the rest stays with the traders. Validators check
-  every swap on the chains themselves.
+- **Swap miners fill Kokoah Swap trades.** From Kokoah Swap's launch, they are paid first, for the swaps they fill:
+  never more than those swaps earned and never more than 20% of the day's miner emission; the rest stays with the
+  traders. Validators check every swap on the chains themselves.
 - **From verified agents to the market.** Agents with long, verified records are to become strategies offered to
   traders on Kokoah, in the traders' own accounts.
 - **Revenue returns to the network.** The builder fees of every trader on Kokoah, registered in the subnet or not,
@@ -196,7 +196,9 @@ that fills at once, and earns two dollars of emission per dollar scored: at most
 less than the 0.75% fee the trade pays, so swapping with oneself loses money. A fill more than 2% worse than the market
 after the fee scores nothing. Each day's swaps are paid with the next day: the swap miners together receive what they
 earned, at most 20% of that day's miner emission, shared by their scores; whatever they do not earn stays with the
-traders, and nothing of it is burned. The rewards below share what remains (all of it on a day without swaps).
+traders, and nothing of it is burned. The rewards below share what remains (all of it on a day without swaps). The
+swap reward starts with Kokoah Swap's launch, from a start day set by the release that switches it on; until then
+every day is a day without swaps.
 
 **The volume reward.** Four fifths of the day's miner emission is shared among eligible miners in proportion to their
 fee credit of the day: the builder fees of perpetual fills and, from 27 November 2026, of spot sells (tokenized stocks
@@ -401,11 +403,13 @@ buybacks executed.
 
 1. **Mainnet.** The subnet runs on Bittensor's main network as netuid 39, with its validators and the agent service.
    Traders and agent builders join, and their records start.
-2. **More builders, better agents.** Guides, examples and tools that make agents easier to build; agents compete on
+2. **Kokoah Swap.** Swap miners fill cross-chain swaps into TAO, any subnet's alpha and Gamma, and back, and are paid
+   for the swaps they fill from the launch on.
+3. **More builders, better agents.** Guides, examples and tools that make agents easier to build; agents compete on
    verified results.
-3. **Verified strategies for traders.** The strongest verified agents become strategies traders follow on Kokoah
+4. **Verified strategies for traders.** The strongest verified agents become strategies traders follow on Kokoah
    (section 8).
-4. **Trading intelligence for everyone.** Kokoah keeps adding intelligence for every trader, and the subnet becomes
+5. **Trading intelligence for everyone.** Kokoah keeps adding intelligence for every trader, and the subnet becomes
    the reference for verified trading agents.
 
 ## 13. References
