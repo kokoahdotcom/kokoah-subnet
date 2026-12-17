@@ -339,8 +339,8 @@ async def submit_weights(
 
 
 SWAPS_AHEAD_EVERY_S = 1800.0  # between two passes over the swaps of a day not scored yet
-SWAPS_AHEAD_AFTER_S = 3600.0  # they start this long after the day's settlement window closed: every block of it is
-# final by then, so a transaction not found, or a leg not completed, can no longer turn into a trade that counts
+SWAPS_AHEAD_AFTER_S = 3600.0  # they start this long after the day's settlement window closed: its blocks are final by
+# then (checked before a transaction counts as not found), so an outcome no longer changes
 SWAPS_AHEAD_DAYS = 3  # swap days whose checks are kept in memory
 
 
@@ -367,21 +367,25 @@ async def read_swaps_ahead(
     now: float | None = None,
     swap_http: Any = None,
     swap_reader: Any = None,
-) -> dict[str, int]:
+) -> dict[str, dict[str, int]]:
     """One pass over the swaps of the days not scored yet (section 17): the checks scoring will make, made while there
-    is time and kept in `ahead`, so a day's number of trades never outgrows the scoring hour. Returns the entries kept,
-    by day."""
-    clock = now if now is not None else time.time()
-    report: dict[str, int] = {}
-    for swap_day in swap_days_ahead(cfg, params, clock):
+    is time and kept in `ahead`, so that a day's trades need not all be read in the scoring hour. Returns each day's
+    entries, how many are kept, and how many could not be read."""
+    report: dict[str, dict[str, int]] = {}
+    for swap_day in swap_days_ahead(cfg, params, now if now is not None else time.time()):
+        clock = now if now is not None else time.time()
         due = day_end_s(swap_day) + params.swap_scored_after_hours * 3600
         kept = ahead.setdefault(swap_day, ReadAhead())
         while len(ahead) > SWAPS_AHEAD_DAYS:
             del ahead[min(ahead)]
         snap = await snapshot(client, cfg.netuid)
         deadline = time.monotonic() + due - clock
-        await swap_checks(cfg, swap_day, store, client, snap, params, deadline, swap_http, swap_reader, kept)
-        report[swap_day] = len(kept)
+        result, _, _ = await swap_checks(
+            cfg, swap_day, store, client, snap, params, deadline, swap_http, swap_reader, kept
+        )
+        reasons = [str(t.get("reason") or "") for t in result.record.get("trades", [])]
+        unread = sum(1 for r in reasons if r.startswith(("unreadable", "not read: the swap side's time")))
+        report[swap_day] = {"entries": len(reasons), "kept": len(kept), "unread": unread}
     return report
 
 

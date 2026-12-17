@@ -569,16 +569,24 @@ class Leg:
     ts: int
 
 
-async def _final_leg(reader: Reader, chain: str, tx: str, what: str, finalized: dict[str, int]) -> tuple[Any, Leg]:
+async def _final_leg(
+    reader: Reader, chain: str, tx: str, what: str, finalized: dict[str, tuple[int, int]], settle_s: int
+) -> tuple[Any, Leg]:
+    """A leg's receipt and its final block. `finalized`: each chain's final block and its time, read once; `settle_s`:
+    the last second a leg may complete in."""
     r = await reader.receipt(chain, tx)
+    if chain not in finalized:
+        head = await reader.block(chain, "finalized")
+        finalized[chain] = _int(head["number"]), _int(head["timestamp"])
+    final, final_ts = finalized[chain]
     if r is None:
+        if final_ts <= settle_s:  # endpoints that stand still: the transaction may be in blocks they do not have
+            raise ReadError(f"{what}: not found, and {chain}'s final block {final} is not past the settlement window")
         raise Unscored(f"{what}: no such transaction on {chain}")
     if _int(r.get("status", "0x0")) != 1:
         raise Unscored(f"{what}: the transaction failed")
     block = _int(r["blockNumber"])
-    if chain not in finalized:
-        finalized[chain] = _int((await reader.block(chain, "finalized"))["number"])
-    if block > finalized[chain]:
+    if block > final:
         raise ReadError(f"{what}: block {block} on {chain} is not final yet")
     b = await reader.block(chain, block)
     in_block = {str(t).lower() for t in b.get("transactions", []) if isinstance(t, str)}
@@ -657,6 +665,10 @@ class FeedPrices:
             dec = int(decode(["uint8"], _hex(await self.reader.call(chain, feed, calldata("decimals()", [], []))))[0])
             self._latest[key] = (round_id, dec)
         return self._latest[key]
+
+    async def phase(self, chain: str, feed: str) -> int:
+        """The feed's current phase (its aggregator): the one a past price is looked for in first."""
+        return (await self._head(chain, feed))[0] >> 64
 
     async def _last_round(self, chain: str, feed: str, phase: int) -> int:
         """The last round of an earlier phase (its rounds run from 1 without gaps); 0: none."""
@@ -754,7 +766,7 @@ class Checker:
         start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
         self.start_s, self.end_s = int(start), int(start) + 86_400
         self.settle_s = self.end_s + int(params.swap_settle_hours * 3600)
-        self.finalized: dict[str, int] = {}
+        self.finalized: dict[str, tuple[int, int]] = {}
         self.feeds = FeedPrices(reader)
 
     async def coin_usd(self, chain: OutsideChain, token: Token, ts: int) -> float | None:
@@ -791,12 +803,14 @@ class Checker:
         chain = self.dep.chains.get(e.chain)
         if chain is None:
             raise Unscored(f"{e.chain!r} is not a swap chain")
-        lock_r, lock = await _final_leg(self.reader, e.chain, e.lock_tx, "outside lock", self.finalized)
-        claim_r, claim = await _final_leg(self.reader, e.chain, e.claim_tx, "outside claim", self.finalized)
-        bt_r, bt = await _final_leg(self.reader, BITTENSOR, e.bittensor_lock_tx, "Bittensor lock", self.finalized)
-        dl_r, dl = await _final_leg(
-            self.reader, BITTENSOR, e.bittensor_deliver_tx, "Bittensor delivery", self.finalized
-        )
+
+        async def leg(on: str, tx: str, what: str) -> tuple[Any, Leg]:
+            return await _final_leg(self.reader, on, tx, what, self.finalized, self.settle_s)
+
+        lock_r, lock = await leg(e.chain, e.lock_tx, "outside lock")
+        claim_r, claim = await leg(e.chain, e.claim_tx, "outside claim")
+        bt_r, bt = await leg(BITTENSOR, e.bittensor_lock_tx, "Bittensor lock")
+        dl_r, dl = await leg(BITTENSOR, e.bittensor_deliver_tx, "Bittensor delivery")
         # the outside lock under the trade's hash, and its claim
         locks = [
             lg
@@ -879,6 +893,9 @@ class Checker:
         token = chain.tokens.get(str(token_addr).lower())
         if token is None:
             raise Unscored("a coin that is not scored")
+        if token.symbol in chain.feeds:
+            feed = chain.feeds[token.symbol]
+            detail.update(feed=feed, feed_phase=await self.feeds.phase(chain.name, feed))
         price = await self.coin_usd(chain, token, lock.ts)
         if price is None:
             raise Unscored(f"no fresh {token.symbol} price at the lock")
@@ -992,9 +1009,9 @@ def _unreadable(c: Checked) -> bool:
 
 class ReadAhead:
     """A swap day's entries checked before its scoring hour, while its list is already out. Kept: a trade that passes
-    (its blocks are final), and a failed check once a second read, `CONFIRM_AFTER_S` later or more, fails alike (one
-    endpoint's bad answer never settles it); never an entry that could not be read. Scoring takes what is kept as if
-    read then and reads the rest: the result is the same with or without it, only sooner."""
+    (its blocks are final), and a failed check once a second read, `CONFIRM_AFTER_S` later or more, fails alike; never
+    an entry that could not be read. Scoring takes what is kept as if read then and reads the rest: the result is the
+    same with or without it, only sooner."""
 
     def __init__(self) -> None:
         self._made_with: Any = None
@@ -1004,13 +1021,26 @@ class ReadAhead:
     def __len__(self) -> int:
         return len(self._final)
 
-    def use(self, checker: Checker, seats: Sequence[MinerSeat]) -> None:
-        """Start over when anything the checks depend on is not what the kept ones were made with."""
+    async def use(self, checker: Checker, seats: Sequence[MinerSeat]) -> None:
+        """Start over when anything the checks depend on is not what the kept ones were made with, and drop those
+        priced under an earlier phase of their feed (a past price is looked for in the current phase first)."""
         made_with = (checker.day, checker.dep, checker.params, tuple(seats))
         if made_with != self._made_with:
             self._made_with = made_with
             self._final.clear()
             self._failed.clear()
+        now: dict[tuple[str, str], int | None] = {}
+        for key, c in list(self._final.items()):
+            feed = (c.entry.chain, str(c.detail.get("feed", "")))
+            if not feed[1]:
+                continue
+            if feed not in now:
+                try:
+                    now[feed] = await checker.feeds.phase(*feed)
+                except (ReadError, Reverted, ValueError):  # not known now: what is kept stands
+                    now[feed] = None
+            if now[feed] not in (None, c.detail["feed_phase"]):
+                self._final.pop(key, None)
 
     def get(self, key: EntryKey, e: Entry) -> Checked | None:
         c = self._final.get(key)
@@ -1050,8 +1080,8 @@ async def check_day(
     succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
     succeed (in time) gets the same result."""
     keys = [tuple(sorted(e.as_dict().items())) for e in entries]
-    if ahead is not None:
-        ahead.use(checker, seats)
+    if ahead is not None and entries:  # (without entries the seats are not read)
+        await ahead.use(checker, seats)
     first: dict[EntryKey, int] = {}  # an entry's fields -> its first copy's index
     results: dict[int, Checked] = {}  # each first copy read, by index
     failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
