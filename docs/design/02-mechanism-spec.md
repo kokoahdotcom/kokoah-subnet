@@ -693,7 +693,8 @@ during the day never pays more than the cap. Only the swap day's own samples and
 are paid nothing. A trade therefore earns at most `2 × 1.5 × 0.225% = 0.675%` of its size in alpha at `p_swap`, below
 the 0.75% fee it paid; the parameters are refused otherwise. Trading with oneself loses money unless alpha's price rises
 by more than about 10% between the swap and the sale of its pay, which comes with the next day; no one can count on
-that. Whatever swap miners do not earn stays in the trading pool; nothing of the swap pool is burned.
+that, and a trade whose customer is the filler's own address or coldkey scores 0. Whatever swap miners do not earn
+stays in the trading pool; nothing of the swap pool is burned.
 
 **Pay-in and cash-out.** In a pay-in the customer's outside lock pays the filler, and the filler's Bittensor lock
 delivers TAO, alpha or Gamma to the customer; in a cash-out the customer's Bittensor lock delivers TAO or alpha to the
@@ -731,15 +732,18 @@ that still fail after the retries, or entries left unread, can differ between va
   release): `{"version": 1, "day": "YYYY-MM-DD", "trades": [{"id", "filler", "chain", "lock_tx", "claim_tx",
   "bittensor_lock_tx", "bittensor_deliver_tx"}]}`: the trade's hash, the filler's address, the outside chain, and the
   transactions of the outside lock and its claim and of the Bittensor lock and its delivery, published once within hours
-  after the day. A Tron trade adds `network_fee` after the seven fields; a list holds at most 20,000 trades. A list
-  not published when the swap day is scored (404) is noted; one that cannot be fetched after three tries is recorded
-  as an error; either way the swap day is scored without it.
+  after the day. A Tron trade adds `network_fee` after the seven fields; a trade whose filler claimed the customer's
+  lock after its plan's claim time once the customer's secret was out (a free option on the customer's coin; only the
+  gateway sees when the secret was handed over) ends with `"late_claim": true`, and any other value drops the row. A
+  list holds at most 20,000 trades. A list not published when the swap day is scored (404) is noted; one that cannot
+  be fetched after three tries is recorded as an error; either way the swap day is scored without it.
 - **Miners' additions.** A swap miner adds trades the list misses, in the same fields, until a quarter hour before the
   swap day is scored (25 hours after it ends): `kokoah-subnet swap add` signs `kokoah-swap-add-1 day=<day>
   trades=<sha256 of the trades' JSON> hotkey=<ss58> time=<unix ms>` with its hotkey (sent as `0x` and 128 lowercase hex
   digits, the only spelling taken) and sends it to the subnet's service, which serves every addition to validators
   (`GET /swap/additions/<day>`). At most 5 additions a day per hotkey, 20 trades each, the same trades once a day, each
-  trade with exactly the list's 7 fields (and `network_fee` on Tron); only days the swap track counts take additions.
+  trade with exactly the list's 7 fields (and `network_fee` on Tron; never `late_claim`); only days the swap track
+  counts take additions.
   Validators keep only additions the hotkey signed while registered (at the swap day's last block, or under the hotkey
   that seat moved to since by a hotkey swap), by the time the swap day is scored, each signed addition once, and of
   them only the signer's own fills (the filler's mapped account is the hotkey's coldkey).
@@ -748,19 +752,23 @@ that still fail after the retries, or entries left unread, can differ between va
 succeeded and are in final blocks (each receipt checked against its block's hash and transactions); they carry the
 events of the configured contracts (`Locked` and `Claimed` of `HashEscrow`, `Locked` and `Delivered` of `HashPayIn`);
 both locks are under the trade's hash; the claim and the delivery are of those very locks; the entry's filler is the one
-paid; the full fee was paid; the coin is scored and priced; on Tron, the trade's network fee is recorded; a pay-in's
+paid; the customer is not the filler (neither a pay-in's payer and the coldkey it receives at, nor a cash-out's
+Bittensor locker and the address it is paid at, is the filler's address or its mapped account); the full fee was paid;
+the coin is scored and priced; on Tron, the trade's network fee is recorded; a pay-in's
 customer got the alpha it bought (`HashPayIn` pays an alpha lock in TAO once its subnet is gone, `PaidInTao`: such a
 pay-in scores 0). An entry that fails any check, or whose chain answers cannot be decoded (a call the chain refuses is
 an answer too), scores 0: a wrong list or a false addition can never pay a fake trade. In a day each trade (its hash,
 and each of its two locks) counts once, for the first entry that passes, so one trade and one fee are never paid twice;
 an exact repeat of an entry is not read again. An entry whose reads still fail after each endpoint's retries scores 0
-and the gap is recorded: the swap side never holds the day.
+and the gap is recorded: the swap side never holds the day. A trade the list marks `late_claim` scores 0 and is not
+read, whoever names it: its list row, and any addition of the same trade's hash.
 
 **Prices.** TAO/USD at a Bittensor block is the chain's own accepted price (`TaoUsdPrice`), fed within 300 blocks;
 otherwise the trade is not scored. A coin with a price feed is priced by the feed's round in force at its lock, no
 older than an hour (or the feed's own limit in the settings), read from the feed's recorded rounds at the latest
-block, in the feed's current phase or an earlier one. A stablecoin without a feed counts as
-1 USD. If such a coin lost its peg, a trade in it would be counted above its worth: the margin between 0.675% and
+block, in the feed's current phase or an earlier one. Stablecoins are priced by their feeds where the release gives
+one; a stablecoin without a feed counts as 1 USD (USDT on Tron, as Kokoah Swap values it there). If such a coin lost
+its peg, a trade in it would be counted above its worth: the margin between 0.675% and
 the 0.75% fee absorbs a depeg of up to about 10%; a coin that loses more is removed from the scored coins by a
 release.
 

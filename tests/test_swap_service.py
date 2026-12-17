@@ -102,6 +102,8 @@ def test_what_the_service_refuses(service: TestClient, clock: Clock) -> None:
     assert service.post("/swap/additions", json=stale).status_code == 400  # signed too long ago
     padded = {**TRADE, "note": "x" * 100}
     assert service.post("/swap/additions", json=body(clock, trades=[padded])).status_code == 400  # unknown fields
+    late = {**TRADE, "late_claim": True}  # only the list says a claim was late
+    assert service.post("/swap/additions", json=body(clock, trades=[late])).status_code == 400
     assert service.post("/swap/additions", json=body(clock, trades=[TRADE] * 21)).status_code == 400  # too many
     big = body(clock, note="x" * 40_000)
     assert service.post("/swap/additions", json=big).status_code == 413  # capped before it is read

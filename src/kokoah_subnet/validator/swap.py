@@ -76,6 +76,8 @@ MAX_ADDITION_TRADES = 20  # per signed addition
 MAX_ADDITIONS = 5  # per hotkey and day: the earliest signed count
 ENTRY_KEYS = ("id", "filler", "chain", "lock_tx", "claim_tx", "bittensor_lock_tx", "bittensor_deliver_tx")
 NETWORK_FEE = "network_fee"  # optional, after the seven: a trade's network fee on a chain with one (Tron)
+LATE_CLAIM = "late_claim"  # optional, last, only ever true and only in the list: the filler claimed late
+LATE_CLAIM_REASON = "late claim: the filler claimed after its time once the customer's secret was out"
 NETWORK_FEE_RE = re.compile(r"[0-9]{1,30}")  # whole base units of the trade's coin (matched whole)
 CHAIN_RE = re.compile(r"[a-z0-9_-]{1,32}")  # each pattern is matched whole (fullmatch)
 MAX_FEED_PHASES = 4  # a feed's current phase and up to three before it
@@ -255,6 +257,7 @@ class Entry:
     bittensor_deliver_tx: str
     source: str = "list"  # "list", or "miner <hotkey>"
     network_fee: int | None = None  # on a chain with one (Tron): what the trade paid its filler, in the coin's units
+    late_claim: bool = False  # the list says the filler claimed late: the trade scores nothing, whoever names it
 
     def as_dict(self) -> dict[str, str]:
         out = {
@@ -268,6 +271,8 @@ class Entry:
         }
         if self.network_fee is not None:
             out[NETWORK_FEE] = str(self.network_fee)
+        if self.late_claim:
+            out[LATE_CLAIM] = "true"  # as text, as every value here (the list's own JSON has true)
         return out
 
 
@@ -286,6 +291,8 @@ def parse_entry(raw: Any, source: str) -> Entry:
     fee = raw.get(NETWORK_FEE)
     if fee is not None and (isinstance(fee, bool) or not NETWORK_FEE_RE.fullmatch(str(fee))):
         raise ValueError("network_fee is not a whole number of the coin's base units")
+    if LATE_CLAIM in raw and (source != "list" or raw[LATE_CLAIM] is not True):
+        raise ValueError("late_claim is only in the list, and only ever true")
     return Entry(
         trade_id=fields["id"],
         filler=fields["filler"],
@@ -296,6 +303,7 @@ def parse_entry(raw: Any, source: str) -> Entry:
         bittensor_deliver_tx=fields["bittensor_deliver_tx"],
         source=source,
         network_fee=int(str(fee)) if fee is not None else None,
+        late_claim=raw.get(LATE_CLAIM) is True,
     )
 
 
@@ -840,8 +848,9 @@ class Checker:
         # who filled, from the chains alone: in a pay-in the customer's outside lock pays the filler, who locks on
         # Bittensor; in a cash-out the customer's Bittensor lock pays the filler's coldkey, whose outside lock pays
         # the customer. When the addresses fit both (one address on both sides), the customer is whoever locked first
+        recipient = (await self.bt_lock_keys(bt_id))[0]  # the coldkey the Bittensor lock delivers to
         pay_in = payee == locker
-        cash_out = kind in ("alpha", "tao") and (await self.bt_lock_keys(bt_id))[0] == h160_to_ss58(payer)
+        cash_out = kind in ("alpha", "tao") and recipient == h160_to_ss58(payer)
         if pay_in and cash_out:
             if lock.ts != bt.ts:
                 pay_in = lock.ts < bt.ts
@@ -857,6 +866,11 @@ class Checker:
         filler = payee if pay_in else payer
         if e.filler != filler:
             raise Unscored("the filler is not the one paid in this trade")
+        # the cheapest trade with oneself: the customer is the filler's own address or coldkey (a pay-in's payer and
+        # the coldkey it receives at; a cash-out's Bittensor locker and the address it is paid at). One with a second
+        # key still scores: the fee is the guard there, as every trade earns less than it pays
+        if (payer == filler or recipient == h160_to_ss58(filler)) if pay_in else (filler in (payee, locker)):
+            raise Unscored("the customer is the filler")
         trade_kind = "pay_in" if pay_in else "cash_out"
         seconds = bt.ts - lock.ts if pay_in else lock.ts - bt.ts
         if seconds < 0:
@@ -979,7 +993,8 @@ async def check_day(
     already counted, and an exact repeat of an entry is not read again. An entry that cannot be read (after the
     endpoints' retries) is read once more at the end, then scores nothing and is recorded: the swap side never holds
     the day. The work is bounded: a miner's additions stop being read once `MAX_FAILED_ADDED` of them failed their
-    checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read.
+    checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read. A trade the list
+    marks as a late claim scores nothing and is not read, wherever it is named: its list row, a copy or an addition.
 
     The result is settled from the final answers, in entry order, after every read: a read that failed once and
     succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
@@ -989,6 +1004,7 @@ async def check_day(
     results: dict[int, Checked] = {}  # each first copy read, by index
     failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
     cap_reason = f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks"
+    late_ids = {e.trade_id for e in entries if e.late_claim and e.source == "list"}  # closed, whoever names them
 
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() > deadline
@@ -1016,7 +1032,7 @@ async def check_day(
         if keys[i] in first:
             continue
         first[keys[i]] = i
-        if capped(e) or out_of_time():
+        if e.trade_id in late_ids or capped(e) or out_of_time():
             continue
         results[i] = got = await read(e)
         if failed(got) and e.source != "list":
@@ -1039,16 +1055,18 @@ async def check_day(
     failed_by.clear()
     errors: list[str] = []
     failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
-    late = 0
+    unread = 0
     for i, e in enumerate(entries):
         j = first[keys[i]]
         c = results.get(i)
         if j != i:  # the same chain answers as its first copy: counted already, or failed alike
             reason = settled[j] or "already counted"
+        elif e.trade_id in late_ids:
+            reason = LATE_CLAIM_REASON
         elif capped(e):
             reason = cap_reason
         elif c is None:
-            late += 1
+            unread += 1
             reason = "not read: the swap side's time ran out"
         else:
             reason = None
@@ -1070,8 +1088,8 @@ async def check_day(
         settled.append(t.reason)
         trades.append(t)
         details.append(d)
-    if late:
-        errors.append(f"the swap side's time ran out: {late} entries not read")
+    if unread:
+        errors.append(f"the swap side's time ran out: {unread} entries not read")
     return trades, details, errors
 
 
