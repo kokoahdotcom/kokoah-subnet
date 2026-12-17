@@ -17,6 +17,7 @@ from eth_abi.abi import encode
 
 from kokoah_subnet.mechanism import DEFAULT
 from kokoah_subnet.mechanism.swap import swap_emission_alpha, swap_scores, trade_score
+from kokoah_subnet.validator import evm
 from kokoah_subnet.validator import swap as S
 from kokoah_subnet.validator.builder_feed import NotPublished
 from kokoah_subnet.validator.evm import ReadError, Reverted, Rpc, Unreachable
@@ -1126,8 +1127,6 @@ async def test_a_document_is_fetched_again_after_a_failure_and_read_within_limit
 async def test_an_answer_too_large_or_too_slow_is_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
-    from kokoah_subnet.validator import evm
-
     monkeypatch.setattr(evm, "MAX_ANSWER_BYTES", 1_000)
     big = {"jsonrpc": "2.0", "id": 1, "result": "0x" + "00" * 1_000}
     small = {"jsonrpc": "2.0", "id": 1, "result": "0x01"}
@@ -1368,6 +1367,23 @@ async def test_a_trade_priced_under_an_earlier_phase_of_its_feed_is_read_again()
     assert await coin_usd() == 1.0
     serve(2, 0.999)
     assert await coin_usd() == 0.999
+    # the phase cannot be read, or its answer cannot be decoded: what is kept stands, and the day is settled
+    head = ("base", ETH_FEED, S.calldata("latestRoundData()", [], []), "latest")
+    for answer in ("0x", "0x1234", ReadError("no endpoint"), evm.Oversized("too large"), Reverted("refused")):
+        fake.calls[head] = answer
+        assert await coin_usd() == 0.999
+
+
+async def test_a_chain_that_comes_back_during_the_run_is_read_to_its_new_final_block() -> None:
+    class Halted(Fake):
+        def forget_down(self) -> None:
+            self.finalized["base"] = 10**9  # the chain went on while the other entries were read
+
+    fake = Halted()
+    e = trade(fake)
+    fake.finalized["base"] = 1
+    trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS)
+    assert trades[0].reason is None and not errors
 
 
 async def test_a_failure_that_clears_and_an_unreadable_entry_are_never_kept(monkeypatch: pytest.MonkeyPatch) -> None:

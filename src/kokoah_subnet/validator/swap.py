@@ -1037,7 +1037,7 @@ class ReadAhead:
             if feed not in now:
                 try:
                     now[feed] = await checker.feeds.phase(*feed)
-                except (ReadError, Reverted, ValueError):  # not known now: what is kept stands
+                except Exception:  # noqa: BLE001 - no answer, or one that cannot be decoded: what is kept stands
                     now[feed] = None
             if now[feed] not in (None, c.detail["feed_phase"]):
                 self._final.pop(key, None)
@@ -1129,6 +1129,7 @@ async def check_day(
         forget = getattr(checker.reader, "forget_down", None)
         if callable(forget):
             forget()
+        checker.finalized.clear()  # a chain that came back has newer final blocks
         for i in again:
             if out_of_time():
                 break
