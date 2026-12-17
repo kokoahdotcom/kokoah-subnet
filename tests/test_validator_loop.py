@@ -2337,7 +2337,7 @@ async def test_weights_go_out_every_pass_while_a_long_scoring_pass_runs(
     scored_with: list[str] = []
 
     async def slow_score(
-        cfg: Any, store: Any, hl: Any, client: str, params: Any, now: Any = None, day: Any = None
+        cfg: Any, store: Any, hl: Any, client: str, params: Any, now: Any = None, day: Any = None, **kw: Any
     ) -> Any:
         scored_with.append(client)
         await release.wait()
@@ -2698,6 +2698,7 @@ async def test_the_swap_track_is_scored_only_from_its_day(tmp_path: Path, monkey
         http: Any = None,
         current: Any = (),
         deadline: Any = None,
+        ahead: Any = None,
     ) -> SwapResult:
         assert HK_A in {s.hotkey for s in await seats()}  # the subnet at the day's last block
         return SwapResult({HK_A: 30.0}, {"deployed": True, "trades": []}, [])
@@ -2746,6 +2747,7 @@ def _swap_stand_ins(monkeypatch: pytest.MonkeyPatch, scores: dict[str, float]) -
         http: Any = None,
         current: Any = (),
         deadline: Any = None,
+        ahead: Any = None,
     ) -> SwapResult:
         await seats()
         return SwapResult(dict(scores), {"deployed": True, "trades": [], "scores": scores}, [])
@@ -2804,6 +2806,7 @@ async def test_a_node_without_the_swap_days_state_pays_no_swap_pool_and_never_ho
     from kokoah_subnet.validator import collect as C
 
     _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    monkeypatch.setattr(C, "PRICE_PAUSE_S", 0.0)
     real = C.price_samples  # type: ignore[attr-defined]
 
     async def pruned(client: Any, netuid: int, blocks: Any) -> Any:
@@ -3082,3 +3085,125 @@ async def test_the_days_last_block_from_the_validators_own_node(tmp_path: Path) 
     assert asked and len(asked) < 60
     asked.clear()
     assert await day_end_block(chain, store, DAY, chain._block) == 12_000 and not asked
+
+
+async def test_a_short_failure_of_the_validators_node_costs_no_swap_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kokoah_subnet.validator import collect as C
+
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    monkeypatch.setattr(C, "PRICE_PAUSE_S", 0.0)
+    real = C.price_samples  # type: ignore[attr-defined]
+    failed = 0
+
+    async def blips(client: Any, netuid: int, blocks: Any) -> Any:
+        nonlocal failed
+        if min(blocks) < chain._block - (now - DAY_MS / 1000) / 12 and failed < C.PRICE_ATTEMPTS - 1:
+            failed += 1
+            raise RuntimeError("websocket closed")
+        return await real(client, netuid, blocks)
+
+    monkeypatch.setattr(C, "price_samples", blips)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    now = datetime.now(tz=UTC).timestamp()
+    chain._block = 20_000 + int((now - DAY_MS / 1000) / 12)
+    try:
+        result = await collect_and_score(cfg, DAY, store, hl, chain, replace(DEFAULT, swap_from=PREV))
+    finally:
+        await hl.close()
+    assert failed == C.PRICE_ATTEMPTS - 1 and result.allocation.swap_pays[HK_A] > 0
+    assert not store.execute_sql("select message from errors where stage = 'swap'")
+
+
+def test_a_swap_day_is_read_ahead_from_its_settlement_to_its_scoring_hour(tmp_path: Path) -> None:
+    from kokoah_subnet.validator.loop import swap_days_ahead
+
+    cfg = ValidatorConfig(network="fake", netuid=2, builder="0xb", data_dir=tmp_path, start_day="2026-12-01")
+    on = replace(DEFAULT, swap_from="2026-12-01")
+
+    def at(when: str, cfg: ValidatorConfig = cfg, params: Any = on) -> list[str]:
+        return swap_days_ahead(cfg, params, datetime.fromisoformat(when + "+00:00").timestamp())
+
+    assert at("2026-12-01T10:00") == []  # the first swap day has not ended
+    assert at("2026-12-02T02:59") == []  # trades of it may complete until 02:00, in final blocks an hour later
+    assert at("2026-12-02T03:00") == at("2026-12-03T00:59") == ["2026-12-01"]
+    assert at("2026-12-03T01:00") == []  # its scoring hour
+    assert at("2026-12-03T03:00") == ["2026-12-02"]
+    assert at("2026-12-03T00:59", params=DEFAULT) == []  # the track is off
+    assert at("2026-12-03T12:00", replace(cfg, start_day="2026-12-04")) == []  # paid with a day not scored here
+
+
+async def test_the_checks_read_ahead_reach_the_days_scoring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kokoah_subnet.validator import collect as C
+    from kokoah_subnet.validator.loop import read_swaps_ahead
+    from kokoah_subnet.validator.swap import ReadAhead
+
+    _swap_stand_ins(monkeypatch, {HK_A: 30.0})
+    stand_in = C.score_swap_day  # type: ignore[attr-defined]
+    used: list[tuple[str, Any]] = []
+
+    async def score(inputs: Any, day: str, *rest: Any) -> Any:
+        used.append((day, rest[-1]))
+        return await stand_in(inputs, day, *rest)
+
+    monkeypatch.setattr(C, "score_swap_day", score)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    on = replace(DEFAULT, swap_from=PREV)
+    ahead: dict[str, ReadAhead] = {}
+    try:
+        noon = DAY_MS / 1000 + 43_200
+        assert await read_swaps_ahead(cfg, store, chain, ahead, on, now=noon) == {PREV: 0}
+        assert store.day(DAY) is None and not store.execute_sql("select message from errors")  # nothing is scored
+        result = await collect_and_score(cfg, DAY, store, hl, chain, on, swaps_ahead=ahead)
+    finally:
+        await hl.close()
+    assert result.allocation.swap_pays[HK_A] > 0
+    assert [d for d, _ in used] == [PREV, PREV] and all(a is ahead[PREV] for _, a in used)
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_swaps_are_read_ahead_beside_the_loop_and_a_failure_never_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on: bool
+) -> None:
+    import asyncio
+
+    import bittensor as bt
+
+    from kokoah_subnet.validator import loop
+
+    class Subtensor:
+        def __init__(self, network: str) -> None: ...
+
+        async def __aenter__(self) -> str:
+            return "client"
+
+        async def __aexit__(self, *exc: object) -> None: ...
+
+    reads = passes = 0
+
+    async def read(*args: Any) -> dict[str, int]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise RuntimeError("no endpoint answers")
+        return {}
+
+    async def one_pass(*args: Any, **kw: Any) -> Any:
+        nonlocal passes
+        passes += 1
+        await asyncio.sleep(0.01)
+        if passes == 10:
+            raise asyncio.CancelledError  # ends the test's loop
+        return {}
+
+    monkeypatch.setattr(bt, "Subtensor", Subtensor)
+    monkeypatch.setattr(bt, "Wallet", lambda **_: WALLET)
+    monkeypatch.setattr(loop, "chain_step", one_pass)
+    monkeypatch.setattr(loop, "read_swaps_ahead", read)
+    monkeypatch.setattr(loop, "SWAPS_AHEAD_EVERY_S", 0.001)
+    monkeypatch.setattr(loop, "scoring_due", lambda *a, **k: False)
+    cfg = ValidatorConfig(network="fake", netuid=2, builder="0xbuilder", data_dir=tmp_path, poll_s=0)
+    with pytest.raises(asyncio.CancelledError):
+        await loop.run(cfg, replace(DEFAULT, swap_from="2020-01-01") if on else DEFAULT)
+    assert passes == 10 and (reads >= 2 if on else reads == 0)

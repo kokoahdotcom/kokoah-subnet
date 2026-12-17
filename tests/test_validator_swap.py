@@ -1246,3 +1246,62 @@ async def test_a_read_that_fails_once_settles_exactly_as_one_that_never_failed()
     reasons, counted, errors = runs[0]
     assert counted == ["list"] and reasons[5] == "already counted" and not errors  # the list's entry keeps its trade
     assert reasons[4] is not None and reasons[4].startswith("not read: 3 of this miner's")
+
+
+async def test_checks_read_ahead_give_the_same_day_without_reading_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    class Counting(Fake):
+        reads = 0
+
+        async def receipt(self, chain: str, tx: str) -> dict[str, Any] | None:
+            self.reads += 1
+            return await super().receipt(chain, tx)
+
+    fake = Counting()
+    good, sale = trade(fake), trade(fake, "cash_out", out=3)
+    own = trade(fake, customer=FILLER)  # fails a check on every read
+    missing = replace(trade(fake), lock_tx=h(920_000))  # no node has it yet
+    entries = [good, sale, own, missing, replace(good, source="miner hk-filler")]
+    plain = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS)
+    ahead, past = S.ReadAhead(), time.monotonic() - 1
+
+    async def day(deadline: float | None = None, seats: list[S.MinerSeat] = SEATS) -> Any:
+        fake.reads = 0
+        return await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, seats, deadline, ahead)
+
+    assert await day() == plain and len(ahead) == 2  # the trades that pass; a check failed once is not final
+    assert await day() == plain and len(ahead) == 2  # nor one failed again at once
+    late = await day(past)  # the time is out: what is kept still counts, the rest is not read
+    assert [t.reason for t in late[0][:2]] == [None, None] and fake.reads == 0
+    assert all("time ran out" in (t.reason or "") for t in late[0][2:4])
+    monkeypatch.setattr(S, "CONFIRM_AFTER_S", 0.0)
+    assert await day() == plain and len(ahead) == 4 and fake.reads > 0  # failed alike later: final
+    assert await day(past) == plain and fake.reads == 0
+    # an addition of a kept trade is recorded as its miner's, and what a pass settled never leaks into the next
+    entries = [replace(good, source="miner hk-filler"), good]
+    trades, details, _ = await day(past)
+    assert [t.reason for t in trades] == [None, "already counted"] and details[0]["source"] == "miner hk-filler"
+    # other seats: nothing kept is used
+    other = [replace(SEATS[0], uid=9)]
+    _, details, _ = await day(None, other)
+    assert fake.reads > 0 and details[0]["uid"] == 9
+
+
+async def test_a_failure_that_clears_and_an_unreadable_entry_are_never_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(S, "CONFIRM_AFTER_S", 0.0)
+    fake, ahead = Fake(), S.ReadAhead()
+    e = trade(fake)
+    receipt_of = fake.receipts.pop(("base", e.lock_tx))  # the nodes asked do not have it yet
+
+    async def reason() -> str | None:
+        trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, None, ahead)
+        return trades[0].reason
+
+    assert "no such transaction" in str(await reason()) and len(ahead) == 0
+    fake.down.add("base")
+    for _ in range(3):
+        assert str(await reason()).startswith("unreadable") and len(ahead) == 0
+    fake.down.clear()
+    fake.receipts[("base", e.lock_tx)] = receipt_of
+    assert await reason() is None and len(ahead) == 1
