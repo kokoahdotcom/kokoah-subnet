@@ -733,11 +733,10 @@ that still fail after the retries, or entries left unread, can differ between va
   "bittensor_lock_tx", "bittensor_deliver_tx"}]}`: the trade's hash, the filler's address, the outside chain, and the
   transactions of the outside lock and its claim and of the Bittensor lock and its delivery, published once within hours
   after the day. A Tron trade adds `network_fee` after the seven fields; a trade whose filler claimed the customer's
-  lock after its plan's claim time once the customer's secret was out (a free option on the customer's coin, which
-  only the gateway sees) ends with `"late_claim": true`, and any other value drops the row. A list holds at most
-  20,000 trades. A list
-  not published when the swap day is scored (404) is noted; one that cannot be fetched after three tries is recorded
-  as an error; either way the swap day is scored without it.
+  lock after its plan's claim time once the customer's secret was out (a free option on the customer's coin; only the
+  gateway sees when the secret was handed over) ends with `"late_claim": true`, and any other value drops the row. A
+  list holds at most 20,000 trades. A list not published when the swap day is scored (404) is noted; one that cannot
+  be fetched after three tries is recorded as an error; either way the swap day is scored without it.
 - **Miners' additions.** A swap miner adds trades the list misses, in the same fields, until a quarter hour before the
   swap day is scored (25 hours after it ends): `kokoah-subnet swap add` signs `kokoah-swap-add-1 day=<day>
   trades=<sha256 of the trades' JSON> hotkey=<ss58> time=<unix ms>` with its hotkey (sent as `0x` and 128 lowercase hex

@@ -464,7 +464,12 @@ def test_a_seat_whose_hotkey_moved_shares_one_additions_cap() -> None:
 async def test_a_trade_with_the_fillers_own_address_or_coldkey_scores_nothing(kind: str) -> None:
     out = 4 if kind == "pay_in" else 3
     fake = Fake()
-    for e in (trade(fake, kind, out=out, customer=FILLER, delay=0), trade(fake, kind, out=out, bt_customer=FILLER)):
+    own = (
+        trade(fake, kind, out=out, customer=FILLER, delay=0),  # both of the customer's sides
+        trade(fake, kind, out=out, customer=FILLER, bt_customer="0x" + "f2" * 20),  # its outside side alone
+        trade(fake, kind, out=out, bt_customer=FILLER),  # its Bittensor side alone
+    )
+    for e in own:
         c = await check(fake, e)
         assert c.trade.reason == "the customer is the filler" and trade_score(c.trade, ON) == 0
     assert (await check(fake, trade(fake, kind, out=out))).trade.reason is None

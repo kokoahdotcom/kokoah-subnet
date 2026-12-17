@@ -272,7 +272,7 @@ class Entry:
         if self.network_fee is not None:
             out[NETWORK_FEE] = str(self.network_fee)
         if self.late_claim:
-            out[LATE_CLAIM] = "true"
+            out[LATE_CLAIM] = "true"  # as text, as every value here (the list's own JSON has true)
         return out
 
 
@@ -1055,7 +1055,7 @@ async def check_day(
     failed_by.clear()
     errors: list[str] = []
     failures: set[str] = set()  # each distinct read failure is recorded once (a down chain fails every entry alike)
-    late = 0
+    unread = 0
     for i, e in enumerate(entries):
         j = first[keys[i]]
         c = results.get(i)
@@ -1066,7 +1066,7 @@ async def check_day(
         elif capped(e):
             reason = cap_reason
         elif c is None:
-            late += 1
+            unread += 1
             reason = "not read: the swap side's time ran out"
         else:
             reason = None
@@ -1088,8 +1088,8 @@ async def check_day(
         settled.append(t.reason)
         trades.append(t)
         details.append(d)
-    if late:
-        errors.append(f"the swap side's time ran out: {late} entries not read")
+    if unread:
+        errors.append(f"the swap side's time ran out: {unread} entries not read")
     return trades, details, errors
 
 
