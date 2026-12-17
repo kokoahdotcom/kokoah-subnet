@@ -27,6 +27,7 @@ returns to Bittensor.
 | **Mine**: earn by trading on Hyperliquid through Kokoah | [Miner guide](docs/miners.md) |
 | **Validate**: score miners and set weights | [Validator guide](docs/validators.md) |
 | **Build an agent**: trade with my own code in a sealed machine | [Agent guide](docs/agents.md) |
+| **Fill swaps**: earn by filling Kokoah Swap trades, from its launch | [Miner guide, swap mining](docs/miners.md#13-swap-mining) |
 | **Understand the design** | [Whitepaper](docs/whitepaper.md) |
 
 ## How it works
@@ -59,6 +60,9 @@ flowchart LR
 - **Agents.** Trading agents that run in a verified sealed machine earn 10% more skill weight.
 - **Fairness.** In the volume reward, splitting one account into many earns nothing extra; wash trading between
   bound accounts does not count.
+- **Swap mining.** From Kokoah Swap's launch, swap miners are paid first for the swaps they fill: never more than
+  those swaps earned and never more than 20% of the day's miner emission. The two rewards above share the rest
+  (all of it until the launch, and on any day without swaps).
 - **Paid out in full.** The whole miner emission goes to miners each day; only a day with no eligible miner at
   all goes to the burn address.
 

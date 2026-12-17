@@ -310,7 +310,9 @@ A swap miner fills [Kokoah Swap](https://kokoah.com) trades: people and agents s
 Arbitrum, BNB Chain or Tron (USDC, USDT, DAI, ETH, BNB; USDT on Tron) for TAO, any subnet's alpha or Gamma, and back.
 Every trade settles with two hash locks, one on each chain, so no one, the miner included, can take the customer's
 coins. Swap miners win orders in a sealed quote auction and fill them with their own funds. **The swap miner software
-comes from Kokoah Swap and is not public yet; this section will link to it.**
+comes from Kokoah Swap and is not public yet; this section will link to it.** Swap mining starts with Kokoah Swap's
+launch, from a start day set by the release that switches it on; until then no swap scores, and the whole miner
+emission goes to traders.
 
 **What you need.**
 
