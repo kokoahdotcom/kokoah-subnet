@@ -243,7 +243,9 @@ All times are UTC.
    Arbitrum, BNB Chain, Tron and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for
    coin prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
    endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
-   the same for every validator. Nothing of it is waited for long: a list or additions not published yet are noted;
+   the same for every validator. It starts these checks 3 hours after the swap day ends and goes over them every half hour
+   (`swaps read ahead` in the log, with the entries settled so far), kept in memory: at scoring only the rest is read,
+   and after a restart they are simply made again. Nothing of it is waited for long: a list or additions not published yet are noted;
    an unreachable list or service (after three tries), an entry that cannot be read (after one more try at the end),
    entries left after the swap side's hour, anything else that fails on the swap side, or the swap day's own alpha
    price samples and TAO candles missing (then the swap pool pays nothing) are recorded as `swap` errors, and the day
