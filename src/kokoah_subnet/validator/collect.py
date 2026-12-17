@@ -14,6 +14,7 @@ import logging
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -82,7 +83,7 @@ from .hyperliquid import (
 from .proof import Lookups, prove_history_fills
 from .run import result_json
 from .store import Store, profit_key
-from .swap import GENESIS, MinerSeat, block_at, hotkey_moves
+from .swap import GENESIS, MinerSeat, ReadAhead, block_at, hotkey_moves
 from .swap_day import SwapInputs, SwapResult, day_end_s, fetch_swap_inputs, score_swap_day
 
 log = logging.getLogger("kokoah_subnet.validator")
@@ -182,6 +183,8 @@ async def day_end_block(client: Any, store: Store, day: str, head: int) -> int:
 DAY_CANDLES = ":1h-mean"  # the mark's source when it is the day's own candles
 SWAP_BUDGET_S = 3600.0  # the swap side's time for its entries: those left are recorded as not read
 SWAP_LIMIT_S = 2 * SWAP_BUDGET_S  # past this the swap side is stopped and pays nothing that day (never expected)
+PRICE_ATTEMPTS = 3  # tries at the swap day's price samples: a blip of the validator's node costs no swap pool
+PRICE_PAUSE_S = 10.0
 
 
 class SwapNodeError(RuntimeError):
@@ -381,11 +384,47 @@ async def swap_side(
     params: Params,
     swap_http: Any = None,
     swap_reader: Any = None,
+    ahead: ReadAhead | None = None,
 ) -> tuple[SwapResult, float]:
-    """The swap day's scores (section 17), by the hotkeys the weights go to, and the price their earnings convert at:
-    its list and additions, every entry checked on chain, the seats at its last block. Failures are recorded in the
-    result; the validator's own node's raise SwapNodeError (`collect_and_score` stops every other one)."""
+    """The swap day's scores (section 17), by the hotkeys the weights go to, and the price their earnings convert at.
+    Failures are recorded in the result; the validator's own node's raise SwapNodeError (`collect_and_score` stops
+    every other one)."""
     deadline = time.monotonic() + SWAP_BUDGET_S
+    result, day_end_seats, current = await swap_checks(
+        cfg, swap_day, store, client, snap, params, deadline, swap_http, swap_reader, ahead
+    )
+    # a hotkey swapped since the swap day ended (the same UID, coldkey and registration under a new hotkey) keeps that
+    # day's swap pay: it is paid to the hotkey the weights go to
+    moves = {old: new for old, new in hotkey_moves(day_end_seats, current).items() if old in result.scores}
+    earned = {old: result.scores.pop(old) for old in moves}  # decided from the day's scores, never chained
+    for from_hk, to_hk in moves.items():
+        result.scores[to_hk] = result.scores.get(to_hk, 0.0) + earned[from_hk]
+        result.record.setdefault("notes", []).append(
+            f"the day's swap pay of {from_hk} goes to its new hotkey {to_hk} (hotkey swap)"
+        )
+    if not any(v > 0 for v in result.scores.values()):
+        return result, 0.0  # nothing to pay: no prices read
+    price, blocks, why = await swap_day_price(cfg, swap_day, hl, client, snap, now, params)
+    result.record["price_blocks"] = blocks
+    if price <= 0:
+        result.errors.append(f"{why}: the swap pool pays nothing for {swap_day}")
+    return result, price
+
+
+async def swap_checks(
+    cfg: ValidatorConfig,
+    swap_day: str,
+    store: Store,
+    client: Any,
+    snap: Any,
+    params: Params,
+    deadline: float,
+    swap_http: Any = None,
+    swap_reader: Any = None,
+    ahead: ReadAhead | None = None,
+) -> tuple[SwapResult, list[MinerSeat], list[MinerSeat]]:
+    """The swap day's list and additions, every entry checked on chain until `deadline`; the seats at the day's last
+    block (empty when nothing needed them) and now. Run at the day's scoring, and before it to read ahead (`ahead`)."""
     network, why = await swap_network(cfg, client)
     if not network:
         swap_in = SwapInputs(None, errors=[why])
@@ -406,24 +445,9 @@ async def swap_side(
         return day_end_seats
 
     result = await score_swap_day(
-        swap_in, swap_day, seats_at_day_end, params, swap_reader, swap_http, current, deadline
+        swap_in, swap_day, seats_at_day_end, params, swap_reader, swap_http, current, deadline, ahead
     )
-    # a hotkey swapped since the swap day ended (the same UID, coldkey and registration under a new hotkey) keeps that
-    # day's swap pay: it is paid to the hotkey the weights go to
-    moves = {old: new for old, new in hotkey_moves(day_end_seats, current).items() if old in result.scores}
-    earned = {old: result.scores.pop(old) for old in moves}  # decided from the day's scores, never chained
-    for from_hk, to_hk in moves.items():
-        result.scores[to_hk] = result.scores.get(to_hk, 0.0) + earned[from_hk]
-        result.record.setdefault("notes", []).append(
-            f"the day's swap pay of {from_hk} goes to its new hotkey {to_hk} (hotkey swap)"
-        )
-    if not any(v > 0 for v in result.scores.values()):
-        return result, 0.0  # nothing to pay: no prices read
-    price, blocks, why = await swap_day_price(cfg, swap_day, hl, client, snap, now, params)
-    result.record["price_blocks"] = blocks
-    if price <= 0:
-        result.errors.append(f"{why}: the swap pool pays nothing for {swap_day}")
-    return result, price
+    return result, day_end_seats, current
 
 
 async def swap_day_price(
@@ -433,11 +457,17 @@ async def swap_day_price(
     hourly TAO/USD close (section 17); 0 and why when either is missing."""
     start_ms, end_ms = day_bounds_ms(swap_day)
     blocks = day_sample_blocks(snap.block, now.timestamp(), start_ms / 1000, snap.tempo, params.price_samples)
-    try:
-        samples = await price_samples(client, cfg.netuid, blocks)
-    except Exception as exc:  # noqa: BLE001 - up to 49 h back, older than the traders' reads: a node that keeps
-        # less state pays no swap pool that day (recorded) rather than holding the traders' day for good
-        return 0.0, blocks, f"no price samples of {swap_day} ({type(exc).__name__}: {exc})"[:300]
+    for attempt in range(PRICE_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(PRICE_PAUSE_S)
+        try:
+            samples = await price_samples(client, cfg.netuid, blocks)
+            break
+        except Exception as exc:  # noqa: BLE001 - up to 49 h back, older than the traders' reads: a node that keeps
+            # less state pays no swap pool that day (recorded) rather than holding the traders' day for good
+            why = f"no price samples of {swap_day} ({type(exc).__name__}: {exc})"[:300]
+    else:
+        return 0.0, blocks, why
     if not samples:
         return 0.0, blocks, f"no price samples of {swap_day}"
     try:
@@ -464,8 +494,10 @@ async def collect_and_score(
     agent_http: Any = None,
     swap_http: Any = None,
     swap_reader: Any = None,
+    swaps_ahead: Mapping[str, ReadAhead] | None = None,
 ) -> DayResult:
-    """Fetch everything for `day` (a completed UTC day), store it, score it, store the result."""
+    """Fetch everything for `day` (a completed UTC day), store it, score it, store the result. `swaps_ahead`: the
+    swap checks already made before the scoring hour, by swap day."""
     start_ms, end_ms = day_bounds_ms(day)
     spot = params.spot_counts(day)  # whether the day's spot fills count for the volume pool (spec 6.9)
     # from spec 7.2: scored from the histories and the recorded orders alone, the builder file never waited for
@@ -1352,8 +1384,12 @@ async def collect_and_score(
     if swap_day is not None:
         try:
             swap_result, swap_price_usd = await asyncio.wait_for(
-                swap_side(cfg, swap_day, store, hl, client, snap, now, params, swap_http, swap_reader), SWAP_LIMIT_S
-            )
+                swap_side(
+                    cfg, swap_day, store, hl, client, snap, now, params, swap_http, swap_reader,
+                    (swaps_ahead or {}).get(swap_day),
+                ),
+                SWAP_LIMIT_S,
+            )  # fmt: skip
         except SwapNodeError:
             raise
         except Exception as exc:  # noqa: BLE001 - recorded; the swap pool pays nothing that day

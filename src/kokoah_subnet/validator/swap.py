@@ -982,11 +982,60 @@ class SwapDay:
     additions: int = 0
 
 
+EntryKey = tuple[tuple[str, str], ...]  # an entry's fields, whoever names it
+CONFIRM_AFTER_S = 1_200.0  # a failed check read ahead is final once a read at least this much later fails alike
+
+
+def _unreadable(c: Checked) -> bool:
+    return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
+
+
+class ReadAhead:
+    """A swap day's entries checked before its scoring hour, while its list is already out. Kept: a trade that passes
+    (its blocks are final), and a failed check once a second read, `CONFIRM_AFTER_S` later or more, fails alike (one
+    endpoint's bad answer never settles it); never an entry that could not be read. Scoring takes what is kept as if
+    read then and reads the rest: the result is the same with or without it, only sooner."""
+
+    def __init__(self) -> None:
+        self._made_with: Any = None
+        self._final: dict[EntryKey, Checked] = {}
+        self._failed: dict[EntryKey, tuple[str, float]] = {}  # why, and when first (`time.monotonic()`)
+
+    def __len__(self) -> int:
+        return len(self._final)
+
+    def use(self, checker: Checker, seats: Sequence[MinerSeat]) -> None:
+        """Start over when anything the checks depend on is not what the kept ones were made with."""
+        made_with = (checker.day, checker.dep, checker.params, tuple(seats))
+        if made_with != self._made_with:
+            self._made_with = made_with
+            self._final.clear()
+            self._failed.clear()
+
+    def get(self, key: EntryKey, e: Entry) -> Checked | None:
+        c = self._final.get(key)
+        return Checked(e, c.trade, {**c.detail, "source": e.source}, c.ids) if c is not None else None
+
+    def put(self, key: EntryKey, c: Checked) -> None:
+        if _unreadable(c):
+            return
+        if c.trade.reason is not None:
+            why, at = self._failed.get(key, ("", 0.0))
+            if why != c.trade.reason:
+                self._failed[key] = (c.trade.reason, time.monotonic())
+                return
+            if time.monotonic() - at < CONFIRM_AFTER_S:
+                return
+        self._failed.pop(key, None)
+        self._final[key] = Checked(c.entry, c.trade, dict(c.detail), c.ids)
+
+
 async def check_day(
     checker: Checker,
     entries: Sequence[Entry],
     seats: Sequence[MinerSeat],
     deadline: float | None = None,
+    ahead: ReadAhead | None = None,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
     """Every entry checked, then settled in order (the list's first, then the miners' additions): the first entry of
     a trade that passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as
@@ -995,12 +1044,15 @@ async def check_day(
     the day. The work is bounded: a miner's additions stop being read once `MAX_FAILED_ADDED` of them failed their
     checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read. A trade the list
     marks as a late claim scores nothing and is not read, wherever it is named: its list row, a copy or an addition.
+    What `ahead` already holds is not read again, and is used even after `deadline`.
 
     The result is settled from the final answers, in entry order, after every read: a read that failed once and
     succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
     succeed (in time) gets the same result."""
     keys = [tuple(sorted(e.as_dict().items())) for e in entries]
-    first: dict[tuple[tuple[str, str], ...], int] = {}  # an entry's fields -> its first copy's index
+    if ahead is not None:
+        ahead.use(checker, seats)
+    first: dict[EntryKey, int] = {}  # an entry's fields -> its first copy's index
     results: dict[int, Checked] = {}  # each first copy read, by index
     failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
     cap_reason = f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks"
@@ -1009,22 +1061,22 @@ async def check_day(
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
-    def unreadable(c: Checked) -> bool:
-        return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
-
     def failed(c: Checked) -> bool:  # an answer from the chains that fails a check, never a read that failed
-        return c.trade.reason is not None and not unreadable(c)
+        return c.trade.reason is not None and not _unreadable(c)
 
     def capped(e: Entry) -> bool:
         return e.source != "list" and failed_by.get(e.source, 0) >= MAX_FAILED_ADDED
 
-    async def read(e: Entry) -> Checked:
+    async def read(i: int) -> Checked:
+        e = entries[i]
         try:
-            return await checker.check(e, seats)
+            c = await checker.check(e, seats)
         except ReadError as exc:
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason
-            return c
+        if ahead is not None:
+            ahead.put(keys[i], c)
+        return c
 
     # reading: a failed check is final, so the count of a miner's failures here never exceeds the settled one (an
     # entry not read here for the cap is capped when settled too)
@@ -1032,12 +1084,17 @@ async def check_day(
         if keys[i] in first:
             continue
         first[keys[i]] = i
-        if e.trade_id in late_ids or capped(e) or out_of_time():
+        if e.trade_id in late_ids or capped(e):
             continue
-        results[i] = got = await read(e)
+        got = ahead.get(keys[i], e) if ahead is not None else None
+        if got is None:
+            if out_of_time():
+                continue
+            got = await read(i)
+        results[i] = got
         if failed(got) and e.source != "list":
             failed_by[e.source] = failed_by.get(e.source, 0) + 1
-    again = sorted(i for i, c in results.items() if unreadable(c))
+    again = sorted(i for i, c in results.items() if _unreadable(c))
     if again:  # once more, every chain asked again: a short outage during the run costs nothing
         forget = getattr(checker.reader, "forget_down", None)
         if callable(forget):
@@ -1045,7 +1102,7 @@ async def check_day(
         for i in again:
             if out_of_time():
                 break
-            results[i] = await read(entries[i])
+            results[i] = await read(i)
 
     # settling, in entry order, from the final answers
     trades: list[SwapTrade] = []
@@ -1081,7 +1138,7 @@ async def check_day(
                 c.detail["reason"] = "already counted"
             elif c.trade.reason is None:
                 seen.update(c.ids)
-            elif unreadable(c) and c.trade.reason not in failures:
+            elif _unreadable(c) and c.trade.reason not in failures:
                 failures.add(c.trade.reason)
                 errors.append(f"{e.trade_id}: {c.trade.reason}")
             t, d = c.trade, c.detail

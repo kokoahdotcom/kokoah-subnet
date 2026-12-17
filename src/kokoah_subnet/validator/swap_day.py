@@ -30,6 +30,7 @@ from .swap import (
     Checker,
     Entry,
     MinerSeat,
+    ReadAhead,
     Reader,
     SwapDeployment,
     check_day,
@@ -111,11 +112,13 @@ async def score_swap_day(
     http: httpx.AsyncClient | None = None,
     current: Sequence[MinerSeat] = (),
     deadline: float | None = None,
+    ahead: ReadAhead | None = None,
 ) -> SwapResult:
     """Every entry checked, the scores by hotkey, and the swap day's section. `seats`: the subnet's UIDs at the swap
     day's last block, or how to read them (from the validator's own node, read only when the day has entries).
     `current`: the UIDs now, so a miner whose hotkey was swapped since can still sign additions with its new one.
-    `deadline` (`time.monotonic()`): entries left when it passes are recorded as not read."""
+    `deadline` (`time.monotonic()`): entries left when it passes are recorded as not read. `ahead`: what earlier
+    passes over the day already checked, and where this one keeps its own."""
     entries = list(inputs.entries)
     notes, errors = list(inputs.notes), list(inputs.errors)
     if inputs.dep is None:
@@ -138,7 +141,7 @@ async def score_swap_day(
             except Exception as exc:  # noqa: BLE001 - the additions are dropped, the list is still scored
                 errors.append(f"swap additions: {type(exc).__name__}: {exc}"[:500])
         checker = Checker(inputs.dep, chain_reader, params, day)
-        trades, details, read_errors = await check_day(checker, entries, seats, deadline)
+        trades, details, read_errors = await check_day(checker, entries, seats, deadline, ahead)
     finally:
         if own and isinstance(chain_reader, ChainReader):
             await chain_reader.aclose()
