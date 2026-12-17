@@ -80,6 +80,7 @@ class Fake:
         self.calls: dict[tuple[str, str, str, int | str], str | Exception] = {}
         self.tao: dict[int, tuple[int, int]] = {}
         self.down: set[str] = set()
+        self.final_ts = T0 + 30 * 86_400  # the outside chain's final block: long past the day
 
     def _up(self, chain: str) -> None:
         if chain in self.down:
@@ -96,7 +97,7 @@ class Fake:
         self._up(chain)
         if number == "finalized":
             number = self.finalized[chain]
-            ts = bt_ts(number) if chain == S.BITTENSOR else 0
+            ts = bt_ts(number) if chain == S.BITTENSOR else self.final_ts
             return {"number": hex(number), "timestamp": hex(ts), "hash": bhash(chain, number), "transactions": []}
         assert isinstance(number, int)
         ts = bt_ts(number) if chain == S.BITTENSOR else self.blocks[chain][number]
@@ -1278,14 +1279,95 @@ async def test_checks_read_ahead_give_the_same_day_without_reading_again(monkeyp
     monkeypatch.setattr(S, "CONFIRM_AFTER_S", 0.0)
     assert await day() == plain and len(ahead) == 4 and fake.reads > 0  # failed alike later: final
     assert await day(past) == plain and fake.reads == 0
+    entries, whole = [], entries
+    # nothing published could be fetched, so the seats are not read either: nothing kept is lost
+    assert await day(None, []) == ([], [], []) and len(ahead) == 4
+    entries = whole
     # an addition of a kept trade is recorded as its miner's, and what a pass settled never leaks into the next
     entries = [replace(good, source="miner hk-filler"), good]
     trades, details, _ = await day(past)
     assert [t.reason for t in trades] == [None, "already counted"] and details[0]["source"] == "miner hk-filler"
-    # other seats: nothing kept is used
+    # other seats, another deployment or other parameters: nothing kept is used
     other = [replace(SEATS[0], uid=9)]
     _, details, _ = await day(None, other)
     assert fake.reads > 0 and details[0]["uid"] == 9
+    for changed in (
+        S.Checker(replace(DEP, tao_price_max_age_blocks=299), fake, ON, DAY),
+        S.Checker(DEP, fake, replace(ON, swap_settle_hours=1.5), DAY),
+    ):
+        fake.reads = 0
+        await S.check_day(changed, entries, SEATS, None, ahead)
+        assert fake.reads > 0
+
+
+async def test_what_a_pass_settled_never_leaks_into_what_is_kept() -> None:
+    fake, ahead = Fake(), S.ReadAhead()
+    good = trade(fake)
+    twin = replace(good, network_fee=5)  # the same trade in other words: read, then already counted
+
+    async def reasons(entries: list[S.Entry], deadline: float | None = None) -> list[str | None]:
+        trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, deadline, ahead)
+        return [t.reason for t in trades]
+
+    assert await reasons([good, twin]) == [None, "already counted"] and len(ahead) == 2
+    assert await reasons([twin, good], 0.0) == [None, "already counted"]
+    assert await reasons([twin], 0.0) == [None]
+
+
+async def test_kept_failures_count_toward_a_miners_cap_as_read_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(S, "CONFIRM_AFTER_S", 0.0)
+    fake, ahead = Fake(), S.ReadAhead()
+    bad = [replace(trade(fake), lock_tx=h(930_000 + i), source="miner hkX") for i in range(S.MAX_FAILED_ADDED)]
+    entries = [*bad, replace(trade(fake), source="miner hkX"), replace(trade(fake), source="miner hk-filler")]
+    plain = await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS)
+    for _ in range(3):
+        assert await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, None, ahead) == plain
+    assert len(ahead) == S.MAX_FAILED_ADDED + 1  # the capped one is never read
+    assert await S.check_day(S.Checker(DEP, fake, ON, DAY), entries, SEATS, 0.0, ahead) == plain
+
+
+async def test_a_chain_that_stands_still_never_settles_a_trade_as_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(S, "CONFIRM_AFTER_S", 0.0)
+    fake, ahead = Fake(), S.ReadAhead()
+    e, checker = trade(fake), S.Checker(DEP, fake, ON, DAY)
+    for chain, tx in (("base", e.claim_tx), (S.BITTENSOR, e.bittensor_deliver_tx)):
+        kept = fake.receipts.pop((chain, tx))  # the endpoints stopped before this block
+        final, fake.final_ts = fake.final_ts, checker.settle_s
+        was = fake.finalized[S.BITTENSOR]
+        fake.finalized[S.BITTENSOR] = BT0 + (checker.settle_s - T0) // 12
+        for _ in range(3):
+            trades, _, errors = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, None, ahead)
+            assert str(trades[0].reason).startswith("unreadable") and len(errors) == 1 and len(ahead) == 0
+        fake.receipts[(chain, tx)], fake.final_ts, fake.finalized[S.BITTENSOR] = kept, final, was
+    trades, _, _ = await S.check_day(S.Checker(DEP, fake, ON, DAY), [e], SEATS, None, ahead)
+    assert trades[0].reason is None and len(ahead) == 1
+
+
+async def test_a_trade_priced_under_an_earlier_phase_of_its_feed_is_read_again() -> None:
+    fake, ahead = Fake(), S.ReadAhead()
+    priced = replace(DEP, chains={"base": replace(DEP.chains["base"], feeds={"USDC": ETH_FEED})})
+    e = trade(fake)
+    lock_ts = T0 + 3600
+
+    def serve(phase: int, price: float) -> None:
+        latest = (phase << 64) | 1
+        fake.calls[("base", ETH_FEED, S.calldata("decimals()", [], []), "latest")] = "0x" + encode(["uint8"], [8]).hex()
+        answer = [latest, int(price * 1e8), lock_ts - 60, lock_ts - 60, latest]
+        out = "0x" + encode(["uint80", "int256", "uint256", "uint256", "uint80"], answer).hex()
+        fake.calls[("base", ETH_FEED, S.calldata("latestRoundData()", [], []), "latest")] = out
+        fake.calls[("base", ETH_FEED, S.calldata("getRoundData(uint80)", ["uint80"], [latest]), "latest")] = out
+
+    async def coin_usd() -> float:
+        _, details, _ = await S.check_day(S.Checker(priced, fake, ON, DAY), [e], SEATS, None, ahead)
+        assert details[0]["reason"] is None and len(ahead) == 1
+        return float(details[0]["coin_usd"])
+
+    serve(1, 1.0)
+    assert await coin_usd() == 1.0
+    serve(1, 1.01)  # (a round never changes: only to show what is kept is used)
+    assert await coin_usd() == 1.0
+    serve(2, 0.999)
+    assert await coin_usd() == 0.999
 
 
 async def test_a_failure_that_clears_and_an_unreadable_entry_are_never_kept(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1299,6 +1381,9 @@ async def test_a_failure_that_clears_and_an_unreadable_entry_are_never_kept(monk
         return trades[0].reason
 
     assert "no such transaction" in str(await reason()) and len(ahead) == 0
+    fake.receipts[("base", e.lock_tx)] = {**receipt_of, "status": "0x0"}
+    assert "failed" in str(await reason()) and len(ahead) == 0  # another failure: not the same answer twice
+    del fake.receipts[("base", e.lock_tx)]
     fake.down.add("base")
     for _ in range(3):
         assert str(await reason()).startswith("unreadable") and len(ahead) == 0

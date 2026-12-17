@@ -3136,7 +3136,7 @@ def test_a_swap_day_is_read_ahead_from_its_settlement_to_its_scoring_hour(tmp_pa
 
 async def test_the_checks_read_ahead_reach_the_days_scoring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from kokoah_subnet.validator import collect as C
-    from kokoah_subnet.validator.loop import read_swaps_ahead
+    from kokoah_subnet.validator.loop import read_swaps_ahead, score_step
     from kokoah_subnet.validator.swap import ReadAhead
 
     _swap_stand_ins(monkeypatch, {HK_A: 30.0})
@@ -3153,13 +3153,45 @@ async def test_the_checks_read_ahead_reach_the_days_scoring(tmp_path: Path, monk
     ahead: dict[str, ReadAhead] = {}
     try:
         noon = DAY_MS / 1000 + 43_200
-        assert await read_swaps_ahead(cfg, store, chain, ahead, on, now=noon) == {PREV: 0}
+        report = await read_swaps_ahead(cfg, store, chain, ahead, on, now=noon)
+        assert report == {PREV: {"entries": 0, "kept": 0, "unread": 0}}
         assert store.day(DAY) is None and not store.execute_sql("select message from errors")  # nothing is scored
-        result = await collect_and_score(cfg, DAY, store, hl, chain, on, swaps_ahead=ahead)
+        scored = await score_step(cfg, store, hl, chain, on, day=DAY, swaps_ahead=ahead)
     finally:
         await hl.close()
-    assert result.allocation.swap_pays[HK_A] > 0
+    assert scored["scored"]["day"] == DAY and scored["scored"]["paid"] > 0
     assert [d for d, _ in used] == [PREV, PREV] and all(a is ahead[PREV] for _, a in used)
+
+
+async def test_a_pass_ahead_ends_at_the_scoring_hour_and_only_the_last_days_are_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from kokoah_subnet.validator import loop
+    from kokoah_subnet.validator.swap import ReadAhead
+    from kokoah_subnet.validator.swap_day import SwapResult
+
+    left: list[float] = []
+
+    async def checks(
+        cfg: Any, day: str, store: Any, client: Any, snap: Any, params: Any, deadline: float, *a: Any
+    ) -> Any:
+        left.append(deadline - time.monotonic())
+        trades = [{"reason": None}, {"reason": "unreadable: base"}, {"reason": "the transaction failed"}]
+        return SwapResult({}, {"trades": trades}, []), [], []
+
+    monkeypatch.setattr(loop, "swap_checks", checks)
+    cfg, store, hl, chain, _, _ = _setup(tmp_path)
+    await hl.close()
+    ahead = {f"2026-10-{d}": ReadAhead() for d in (15, 16, 17, 18)}
+    two_hours_before = DAY_MS / 1000 + 86_400 - 3600  # 23:00: the swap day is scored at 01:00
+    report = await loop.read_swaps_ahead(
+        cfg, store, chain, ahead, replace(DEFAULT, swap_from=PREV), now=two_hours_before
+    )
+    assert report == {PREV: {"entries": 3, "kept": 0, "unread": 1}}
+    assert left == [pytest.approx(7_200, abs=5)]
+    assert sorted(ahead) == ["2026-10-17", "2026-10-18", PREV]
 
 
 @pytest.mark.parametrize("on", [True, False])
@@ -3182,9 +3214,13 @@ async def test_swaps_are_read_ahead_beside_the_loop_and_a_failure_never_stops_it
 
     reads = passes = 0
 
-    async def read(*args: Any) -> dict[str, int]:
+    filled: list[Any] = []
+    used: list[Any] = []
+
+    async def read(cfg: Any, store: Any, client: Any, ahead: Any, *rest: Any) -> dict[str, Any]:
         nonlocal reads
         reads += 1
+        filled.append(ahead)
         if reads == 1:
             raise RuntimeError("no endpoint answers")
         return {}
@@ -3200,10 +3236,17 @@ async def test_swaps_are_read_ahead_beside_the_loop_and_a_failure_never_stops_it
     monkeypatch.setattr(bt, "Subtensor", Subtensor)
     monkeypatch.setattr(bt, "Wallet", lambda **_: WALLET)
     monkeypatch.setattr(loop, "chain_step", one_pass)
+
+    async def score(*args: Any, swaps_ahead: Any = None, **kw: Any) -> dict[str, Any]:
+        used.append(swaps_ahead)
+        return {"scored": None}
+
     monkeypatch.setattr(loop, "read_swaps_ahead", read)
+    monkeypatch.setattr(loop, "score_step", score)
     monkeypatch.setattr(loop, "SWAPS_AHEAD_EVERY_S", 0.001)
-    monkeypatch.setattr(loop, "scoring_due", lambda *a, **k: False)
+    monkeypatch.setattr(loop, "scoring_due", lambda *a, **k: True)
     cfg = ValidatorConfig(network="fake", netuid=2, builder="0xbuilder", data_dir=tmp_path, poll_s=0)
     with pytest.raises(asyncio.CancelledError):
         await loop.run(cfg, replace(DEFAULT, swap_from="2020-01-01") if on else DEFAULT)
     assert passes == 10 and (reads >= 2 if on else reads == 0)
+    assert used and all(a is used[0] and a is not None for a in [*used, *filled])  # scoring takes what the passes fill
