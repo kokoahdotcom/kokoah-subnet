@@ -31,7 +31,18 @@ def test_a_validator_refuses_a_record_of_another_subnet(tmp_path: Path, monkeypa
     store = Store(tmp_path / "validator.sqlite")
     store.start_run(network="test", netuid=385)
     store.close()
-    args = ["validator", "run", "--network", "finney", "--netuid", "39", "--builder", "0x" + "11" * 20]
+    args = [
+        "validator",
+        "run",
+        "--network",
+        "finney",
+        "--netuid",
+        "39",
+        "--builder",
+        "0x" + "11" * 20,
+        "--data-dir",
+        "d",
+    ]
     with pytest.raises(SystemExit, match="this record is for test netuid 385, not finney netuid 39"):
         main([*args, "--data-dir", str(tmp_path), "--once"])
 
@@ -63,3 +74,20 @@ def test_a_migration_bind_says_which_signature_is_wrong(tmp_path: Path, capsys: 
     args = ["miner", "bind", "--netuid", "385", "--address", new.address, "--signature", good_new]
     args += ["--previous-signature", good_old, "--wallet", "miner", "--wallet-path", str(tmp_path / "wallets")]
     assert main([*args, "--wallet-hotkey", "hk"]) == 1 and "together" in capsys.readouterr().out
+
+
+def test_a_test_deployment_file_is_refused_on_mainnet(capsys: pytest.CaptureFixture[str]) -> None:
+    args = [
+        "validator",
+        "run",
+        "--network",
+        "finney",
+        "--netuid",
+        "39",
+        "--builder",
+        "0x" + "11" * 20,
+        "--data-dir",
+        "d",
+    ]
+    assert main([*args, "--swap-deployment", "/tmp/dep.json"]) == 2
+    assert "test networks" in capsys.readouterr().out
