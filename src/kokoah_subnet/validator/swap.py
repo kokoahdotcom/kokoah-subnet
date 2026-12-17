@@ -569,16 +569,24 @@ class Leg:
     ts: int
 
 
-async def _final_leg(reader: Reader, chain: str, tx: str, what: str, finalized: dict[str, int]) -> tuple[Any, Leg]:
+async def _final_leg(
+    reader: Reader, chain: str, tx: str, what: str, finalized: dict[str, tuple[int, int]], settle_s: int
+) -> tuple[Any, Leg]:
+    """A leg's receipt and its final block. `finalized`: each chain's final block and its time, read once; `settle_s`:
+    the last second a leg may complete in."""
     r = await reader.receipt(chain, tx)
+    if chain not in finalized:
+        head = await reader.block(chain, "finalized")
+        finalized[chain] = _int(head["number"]), _int(head["timestamp"])
+    final, final_ts = finalized[chain]
     if r is None:
+        if final_ts <= settle_s:  # endpoints that stand still: the transaction may be in blocks they do not have
+            raise ReadError(f"{what}: not found, and {chain}'s final block {final} is not past the settlement window")
         raise Unscored(f"{what}: no such transaction on {chain}")
     if _int(r.get("status", "0x0")) != 1:
         raise Unscored(f"{what}: the transaction failed")
     block = _int(r["blockNumber"])
-    if chain not in finalized:
-        finalized[chain] = _int((await reader.block(chain, "finalized"))["number"])
-    if block > finalized[chain]:
+    if block > final:
         raise ReadError(f"{what}: block {block} on {chain} is not final yet")
     b = await reader.block(chain, block)
     in_block = {str(t).lower() for t in b.get("transactions", []) if isinstance(t, str)}
@@ -657,6 +665,10 @@ class FeedPrices:
             dec = int(decode(["uint8"], _hex(await self.reader.call(chain, feed, calldata("decimals()", [], []))))[0])
             self._latest[key] = (round_id, dec)
         return self._latest[key]
+
+    async def phase(self, chain: str, feed: str) -> int:
+        """The feed's current phase (its aggregator): the one a past price is looked for in first."""
+        return (await self._head(chain, feed))[0] >> 64
 
     async def _last_round(self, chain: str, feed: str, phase: int) -> int:
         """The last round of an earlier phase (its rounds run from 1 without gaps); 0: none."""
@@ -754,7 +766,7 @@ class Checker:
         start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
         self.start_s, self.end_s = int(start), int(start) + 86_400
         self.settle_s = self.end_s + int(params.swap_settle_hours * 3600)
-        self.finalized: dict[str, int] = {}
+        self.finalized: dict[str, tuple[int, int]] = {}
         self.feeds = FeedPrices(reader)
 
     async def coin_usd(self, chain: OutsideChain, token: Token, ts: int) -> float | None:
@@ -791,12 +803,14 @@ class Checker:
         chain = self.dep.chains.get(e.chain)
         if chain is None:
             raise Unscored(f"{e.chain!r} is not a swap chain")
-        lock_r, lock = await _final_leg(self.reader, e.chain, e.lock_tx, "outside lock", self.finalized)
-        claim_r, claim = await _final_leg(self.reader, e.chain, e.claim_tx, "outside claim", self.finalized)
-        bt_r, bt = await _final_leg(self.reader, BITTENSOR, e.bittensor_lock_tx, "Bittensor lock", self.finalized)
-        dl_r, dl = await _final_leg(
-            self.reader, BITTENSOR, e.bittensor_deliver_tx, "Bittensor delivery", self.finalized
-        )
+
+        async def leg(on: str, tx: str, what: str) -> tuple[Any, Leg]:
+            return await _final_leg(self.reader, on, tx, what, self.finalized, self.settle_s)
+
+        lock_r, lock = await leg(e.chain, e.lock_tx, "outside lock")
+        claim_r, claim = await leg(e.chain, e.claim_tx, "outside claim")
+        bt_r, bt = await leg(BITTENSOR, e.bittensor_lock_tx, "Bittensor lock")
+        dl_r, dl = await leg(BITTENSOR, e.bittensor_deliver_tx, "Bittensor delivery")
         # the outside lock under the trade's hash, and its claim
         locks = [
             lg
@@ -879,6 +893,9 @@ class Checker:
         token = chain.tokens.get(str(token_addr).lower())
         if token is None:
             raise Unscored("a coin that is not scored")
+        if token.symbol in chain.feeds:
+            feed = chain.feeds[token.symbol]
+            detail.update(feed=feed, feed_phase=await self.feeds.phase(chain.name, feed))
         price = await self.coin_usd(chain, token, lock.ts)
         if price is None:
             raise Unscored(f"no fresh {token.symbol} price at the lock")
@@ -982,11 +999,73 @@ class SwapDay:
     additions: int = 0
 
 
+EntryKey = tuple[tuple[str, str], ...]  # an entry's fields, whoever names it
+CONFIRM_AFTER_S = 1_200.0  # a failed check read ahead is final once a read at least this much later fails alike
+
+
+def _unreadable(c: Checked) -> bool:
+    return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
+
+
+class ReadAhead:
+    """A swap day's entries checked before its scoring hour, while its list is already out. Kept: a trade that passes
+    (its blocks are final), and a failed check once a second read, `CONFIRM_AFTER_S` later or more, fails alike; never
+    an entry that could not be read. Scoring takes what is kept as if read then and reads the rest: the result is the
+    same with or without it, only sooner."""
+
+    def __init__(self) -> None:
+        self._made_with: Any = None
+        self._final: dict[EntryKey, Checked] = {}
+        self._failed: dict[EntryKey, tuple[str, float]] = {}  # why, and when first (`time.monotonic()`)
+
+    def __len__(self) -> int:
+        return len(self._final)
+
+    async def use(self, checker: Checker, seats: Sequence[MinerSeat]) -> None:
+        """Start over when anything the checks depend on is not what the kept ones were made with, and drop those
+        priced under an earlier phase of their feed (a past price is looked for in the current phase first)."""
+        made_with = (checker.day, checker.dep, checker.params, tuple(seats))
+        if made_with != self._made_with:
+            self._made_with = made_with
+            self._final.clear()
+            self._failed.clear()
+        now: dict[tuple[str, str], int | None] = {}
+        for key, c in list(self._final.items()):
+            feed = (c.entry.chain, str(c.detail.get("feed", "")))
+            if not feed[1]:
+                continue
+            if feed not in now:
+                try:
+                    now[feed] = await checker.feeds.phase(*feed)
+                except Exception:  # noqa: BLE001 - no answer, or one that cannot be decoded: what is kept stands
+                    now[feed] = None
+            if now[feed] not in (None, c.detail["feed_phase"]):
+                self._final.pop(key, None)
+
+    def get(self, key: EntryKey, e: Entry) -> Checked | None:
+        c = self._final.get(key)
+        return Checked(e, c.trade, {**c.detail, "source": e.source}, c.ids) if c is not None else None
+
+    def put(self, key: EntryKey, c: Checked) -> None:
+        if _unreadable(c):
+            return
+        if c.trade.reason is not None:
+            why, at = self._failed.get(key, ("", 0.0))
+            if why != c.trade.reason:
+                self._failed[key] = (c.trade.reason, time.monotonic())
+                return
+            if time.monotonic() - at < CONFIRM_AFTER_S:
+                return
+        self._failed.pop(key, None)
+        self._final[key] = Checked(c.entry, c.trade, dict(c.detail), c.ids)
+
+
 async def check_day(
     checker: Checker,
     entries: Sequence[Entry],
     seats: Sequence[MinerSeat],
     deadline: float | None = None,
+    ahead: ReadAhead | None = None,
 ) -> tuple[list[SwapTrade], list[dict[str, Any]], list[str]]:
     """Every entry checked, then settled in order (the list's first, then the miners' additions): the first entry of
     a trade that passes the checks counts; a later one of the same trade, or of either of its locks, is recorded as
@@ -995,12 +1074,15 @@ async def check_day(
     the day. The work is bounded: a miner's additions stop being read once `MAX_FAILED_ADDED` of them failed their
     checks, and entries left when `deadline` (`time.monotonic()`) passes are recorded as not read. A trade the list
     marks as a late claim scores nothing and is not read, wherever it is named: its list row, a copy or an addition.
+    What `ahead` already holds is not read again, and is used even after `deadline`.
 
     The result is settled from the final answers, in entry order, after every read: a read that failed once and
     succeeded when read again gives exactly what it would have given at once, so every validator whose reads all
     succeed (in time) gets the same result."""
     keys = [tuple(sorted(e.as_dict().items())) for e in entries]
-    first: dict[tuple[tuple[str, str], ...], int] = {}  # an entry's fields -> its first copy's index
+    if ahead is not None and entries:  # (without entries the seats are not read)
+        await ahead.use(checker, seats)
+    first: dict[EntryKey, int] = {}  # an entry's fields -> its first copy's index
     results: dict[int, Checked] = {}  # each first copy read, by index
     failed_by: dict[str, int] = {}  # a miner's added entries that failed their checks
     cap_reason = f"not read: {MAX_FAILED_ADDED} of this miner's added entries failed their checks"
@@ -1009,22 +1091,22 @@ async def check_day(
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() > deadline
 
-    def unreadable(c: Checked) -> bool:
-        return c.trade.reason is not None and c.trade.reason.startswith("unreadable")
-
     def failed(c: Checked) -> bool:  # an answer from the chains that fails a check, never a read that failed
-        return c.trade.reason is not None and not unreadable(c)
+        return c.trade.reason is not None and not _unreadable(c)
 
     def capped(e: Entry) -> bool:
         return e.source != "list" and failed_by.get(e.source, 0) >= MAX_FAILED_ADDED
 
-    async def read(e: Entry) -> Checked:
+    async def read(i: int) -> Checked:
+        e = entries[i]
         try:
-            return await checker.check(e, seats)
+            c = await checker.check(e, seats)
         except ReadError as exc:
             c = Checked(e, _zero(e, f"unreadable: {exc}"), {"source": e.source, **e.as_dict()})
             c.detail["reason"] = c.trade.reason
-            return c
+        if ahead is not None:
+            ahead.put(keys[i], c)
+        return c
 
     # reading: a failed check is final, so the count of a miner's failures here never exceeds the settled one (an
     # entry not read here for the cap is capped when settled too)
@@ -1032,20 +1114,26 @@ async def check_day(
         if keys[i] in first:
             continue
         first[keys[i]] = i
-        if e.trade_id in late_ids or capped(e) or out_of_time():
+        if e.trade_id in late_ids or capped(e):
             continue
-        results[i] = got = await read(e)
+        got = ahead.get(keys[i], e) if ahead is not None else None
+        if got is None:
+            if out_of_time():
+                continue
+            got = await read(i)
+        results[i] = got
         if failed(got) and e.source != "list":
             failed_by[e.source] = failed_by.get(e.source, 0) + 1
-    again = sorted(i for i, c in results.items() if unreadable(c))
+    again = sorted(i for i, c in results.items() if _unreadable(c))
     if again:  # once more, every chain asked again: a short outage during the run costs nothing
         forget = getattr(checker.reader, "forget_down", None)
         if callable(forget):
             forget()
+        checker.finalized.clear()  # a chain that came back has newer final blocks
         for i in again:
             if out_of_time():
                 break
-            results[i] = await read(entries[i])
+            results[i] = await read(i)
 
     # settling, in entry order, from the final answers
     trades: list[SwapTrade] = []
@@ -1081,7 +1169,7 @@ async def check_day(
                 c.detail["reason"] = "already counted"
             elif c.trade.reason is None:
                 seen.update(c.ids)
-            elif unreadable(c) and c.trade.reason not in failures:
+            elif _unreadable(c) and c.trade.reason not in failures:
                 failures.add(c.trade.reason)
                 errors.append(f"{e.trade_id}: {c.trade.reason}")
             t, d = c.trade, c.detail

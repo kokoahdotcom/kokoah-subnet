@@ -11,7 +11,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,10 +26,12 @@ from kokoah_subnet.mechanism.fills import Fill, parse_builder_csv
 
 from .builder_feed import NotPublished, decompress, download, sha256
 from .chain import BLOCK_SECONDS, set_weights, snapshot, subnet_counters, weights_by_uid, weights_rate_limit
-from .collect import ValidatorConfig, collect_and_score
+from .collect import ValidatorConfig, collect_and_score, swap_checks
 from .hyperliquid import HyperliquidInfo
 from .recorder import MIN_INTERVAL_S, record_step
 from .store import Store
+from .swap import ReadAhead
+from .swap_day import day_end_s
 
 log = logging.getLogger("kokoah_subnet.validator")
 
@@ -125,6 +127,7 @@ async def score_step(
     params: Params = DEFAULT,
     now: float | None = None,
     day: str | None = None,
+    swaps_ahead: Mapping[str, ReadAhead] | None = None,
 ) -> dict[str, Any]:
     """Score the oldest pending day if there is one (retrying missing files hourly). Returns the report's scoring
     part: `scored` (what happened, or None), and `pending_days` while there is a backlog."""
@@ -134,7 +137,9 @@ async def score_step(
     if scoring_due(cfg, store, now, day, params):
         store.set_meta(f"attempt:{target}", str(clock))
         try:
-            result = await collect_and_score(cfg, target, store, hl, client, params, now_ts=clock)
+            result = await collect_and_score(
+                cfg, target, store, hl, client, params, now_ts=clock, swaps_ahead=swaps_ahead
+            )
             report["scored"] = {
                 "day": target,
                 "paid": result.allocation.paid_alpha,
@@ -333,6 +338,57 @@ async def submit_weights(
     return {"day": latest[0], "uids": uids, "ok": ok, "message": message}
 
 
+SWAPS_AHEAD_EVERY_S = 1800.0  # between two passes over the swaps of a day not scored yet
+SWAPS_AHEAD_AFTER_S = 3600.0  # they start this long after the day's settlement window closed: its blocks are final by
+# then (checked before a transaction counts as not found), so an outcome no longer changes
+SWAPS_AHEAD_DAYS = 3  # swap days whose checks are kept in memory
+
+
+def swap_days_ahead(cfg: ValidatorConfig, params: Params, now: float) -> list[str]:
+    """The swap days whose settlement window closed `SWAPS_AHEAD_AFTER_S` ago or more and whose scoring hour (with the
+    next day's) has not come, oldest first."""
+    out = []
+    for back in (2, 1):
+        swap_day = previous_utc_day(now - (back - 1) * 86_400)
+        paid_with = previous_utc_day(now - (back - 2) * 86_400)
+        opens = day_end_s(swap_day) + params.swap_settle_hours * 3600 + SWAPS_AHEAD_AFTER_S
+        due = day_end_s(swap_day) + params.swap_scored_after_hours * 3600
+        if params.swap_on(swap_day) and opens <= now < due and paid_with >= cfg.start_day:
+            out.append(swap_day)
+    return out
+
+
+async def read_swaps_ahead(
+    cfg: ValidatorConfig,
+    store: Store,
+    client: Any,
+    ahead: dict[str, ReadAhead],
+    params: Params = DEFAULT,
+    now: float | None = None,
+    swap_http: Any = None,
+    swap_reader: Any = None,
+) -> dict[str, dict[str, int]]:
+    """One pass over the swaps of the days not scored yet (section 17): the checks scoring will make, made while there
+    is time and kept in `ahead`, so that a day's trades need not all be read in the scoring hour. Returns each day's
+    entries, how many are kept, and how many could not be read."""
+    report: dict[str, dict[str, int]] = {}
+    for swap_day in swap_days_ahead(cfg, params, now if now is not None else time.time()):
+        clock = now if now is not None else time.time()
+        due = day_end_s(swap_day) + params.swap_scored_after_hours * 3600
+        kept = ahead.setdefault(swap_day, ReadAhead())
+        while len(ahead) > SWAPS_AHEAD_DAYS:
+            del ahead[min(ahead)]
+        snap = await snapshot(client, cfg.netuid)
+        deadline = time.monotonic() + due - clock
+        result, _, _ = await swap_checks(
+            cfg, swap_day, store, client, snap, params, deadline, swap_http, swap_reader, kept
+        )
+        reasons = [str(t.get("reason") or "") for t in result.record.get("trades", [])]
+        unread = sum(1 for r in reasons if r.startswith(("unreadable", "not read: the swap side's time")))
+        report[swap_day] = {"entries": len(reasons), "kept": len(kept), "unread": unread}
+    return report
+
+
 class BackgroundScoring:
     """Scoring passes run one at a time beside the validator's loop: each `poll` starts a pass when none is running
     and hands back a finished one's report, so the loop records the tempo and submits weights every pass however long
@@ -397,6 +453,7 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
         else bt.Wallet(name=cfg.wallet_name, hotkey=cfg.wallet_hotkey)
     )
     started = False
+    swaps_ahead: dict[str, ReadAhead] = {}
 
     async def scoring_pass() -> dict[str, Any]:
         # on a connection of its own, so the chain's part of each pass goes on beside it
@@ -405,7 +462,7 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
             return report  # a backlog's pending days, or why a given day is out of order
         try:
             async with bt.Subtensor(cfg.network) as scoring_client:
-                return await score_step(cfg, store, hl, scoring_client, params, day=day)
+                return await score_step(cfg, store, hl, scoring_client, params, day=day, swaps_ahead=swaps_ahead)
         except Exception:
             # the connection failed before the day was tried: it is tried again at the usual pace, not every pass
             store.set_meta(f"attempt:{target}", str(time.time()))
@@ -431,7 +488,19 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                 log.warning("recorder pass failed: %s", exc)
             await asyncio.sleep(max(1, min(cfg.poll_s, MIN_INTERVAL_S)))
 
-    recorder_task = None if once else asyncio.create_task(record_forever())
+    async def read_swaps_forever() -> None:
+        # the swap checks of the days not scored yet, on a connection of its own; nothing while the track is off
+        while True:
+            try:
+                if swap_days_ahead(cfg, params, time.time()):
+                    async with bt.Subtensor(cfg.network) as swap_client:
+                        kept = await read_swaps_ahead(cfg, store, swap_client, swaps_ahead, params)
+                    log.info("swaps read ahead: %s", json.dumps(kept))
+            except Exception as exc:  # noqa: BLE001 - scoring reads what is not kept
+                log.warning("reading swaps ahead failed: %s", exc)
+            await asyncio.sleep(SWAPS_AHEAD_EVERY_S)
+
+    side_tasks = [] if once else [asyncio.create_task(record_forever()), asyncio.create_task(read_swaps_forever())]
     try:
         while True:
             try:
@@ -473,10 +542,10 @@ async def run(cfg: ValidatorConfig, params: Params = DEFAULT, once: bool = False
                 store.put_error(None, None, None, "loop", str(exc))
                 await asyncio.sleep(cfg.poll_s)
     finally:
-        if recorder_task is not None:
-            recorder_task.cancel()
+        for task in side_tasks:
+            task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await recorder_task
+                await task
         await scorer.close()
         await hl.close()
         store.close()
