@@ -236,25 +236,26 @@ All times are UTC.
 4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, the swap pool and the two
    trading rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
 
-   **The swap track** (spec §17, from the day after its start day). Each day also pays the day before's swaps, at
-   the day's usual hour. The validator fetches Kokoah Swap's list of that swap day's trades and the miners' signed
-   additions from the subnet's service, and
-   checks every entry on the chains: receipts and blocks from each chain's free public endpoints (Ethereum, Base,
-   Arbitrum, BNB Chain, Tron and Bittensor's EVM, with fallbacks, paced and retried), the feeds' recorded rounds for
-   coin prices, and, on Bittensor only, the pool and the chain's TAO/USD at past blocks (an archive endpoint). The
-   endpoints, contracts, scored coins and feeds are in the release (`src/kokoah_subnet/validator/swap_deployments.json`),
-   the same for every validator. It starts these checks 3 hours after the swap day ends and goes over them every half hour
-   (`swaps read ahead` in the log, with the entries settled so far), kept in memory: at scoring only the rest is read,
-   and after a restart they are simply made again. Nothing of it is waited for long: a list or additions not published yet are noted;
-   an unreachable list or service (after three tries), an entry that cannot be read (after one more try at the end),
-   entries left after the swap side's hour, anything else that fails on the swap side, or the swap day's own alpha
-   price samples and TAO candles missing (then the swap pool pays nothing) are recorded as `swap` errors, and the day
-   is scored with what could be read. The subnet's seats at the swap day's last block are read from the validator's
-   own node; if that read fails the day waits, as for the traders' reads. The swap day's alpha price is sampled from
-   that node up to 49 hours back: a node that keeps less state pays no swap pool that day (recorded), so give the
-   validator a node that keeps at least two days of state, or an archive node. A validator whose `--network` is an
-   endpoint URL finds its network (and so the release's deployment) by the node's genesis block. The day's artifact has a `swap` section: the swap
-   day, every entry, its checks and score, and the swap pool.
+   **The swap track** (spec §17, from the day after its start day). Each day also pays the day before's swaps, at the
+   day's usual hour. The validator fetches Kokoah Swap's list of that swap day's trades and the miners' signed
+   additions from the subnet's service, and checks every entry on the chains: receipts and blocks from each chain's
+   free public endpoints (Ethereum, Base, Arbitrum, BNB Chain, Tron and Bittensor's EVM, with fallbacks, paced and
+   retried), the feeds' recorded rounds for coin prices, and, on Bittensor only, the pool and the chain's TAO/USD at
+   past blocks (an archive endpoint). The endpoints, contracts, scored coins and feeds are in the release
+   (`src/kokoah_subnet/validator/swap_deployments.json`), the same for every validator. It starts these checks 3
+   hours after the swap day ends and goes over them every half hour (`swaps read ahead` in the log: the day's
+   entries, how many are kept and how many could not be read), kept in memory: at scoring only the rest is read, and
+   after a restart they are simply made again. Nothing of it is waited for long: a list or additions not published
+   yet are noted; an unreachable list or service (after three tries), an entry that cannot be read (after one more
+   try at the end), entries left after the swap side's hour, anything else that fails on the swap side, or the swap
+   day's own alpha price samples (tried three times) and TAO candles missing (then the swap pool pays nothing) are
+   recorded as `swap` errors, and the day is scored with what could be read. The subnet's seats at the swap day's
+   last block are read from the validator's own node; if that read fails the day waits, as for the traders' reads.
+   The swap day's alpha price is sampled from that node up to 49 hours back: a node that keeps less state pays no
+   swap pool that day (recorded), so give the validator a node that keeps at least two days of state, or an archive
+   node. A validator whose `--network` is an endpoint URL finds its network (and so the release's deployment) by the
+   node's genesis block. The day's artifact has a `swap` section: the swap day, every entry, its checks and score,
+   and the swap pool.
 5. **Weights.** Submitted every tempo (360 blocks, about 72 minutes) from the latest scored day, also while a long
    scoring pass runs: scoring runs beside the loop, on a connection of its own. The SDK follows the subnet's
    settings, including commit-reveal.
