@@ -21,6 +21,7 @@ from kokoah_subnet.mechanism.skillpool import (
     volume_factor,
 )
 from kokoah_subnet.mechanism.swap import SwapTrade, swap_emission_alpha, swap_scores
+from kokoah_subnet.mechanism.weekly import week_score
 
 P = DEFAULT
 A = P.miner_pool_alpha
@@ -141,6 +142,31 @@ def agent_bonus() -> None:
     print(f"      s(0.25) = {adjusted_skill(0.25, P)}, v($500k) = {volume_factor(5e5, P)}")
 
 
+def skill_week() -> None:
+    print("7. The skill week (section 7b): $3M and a profit after fees in seven days; never more than the fees paid")
+    rng = random.Random(8)
+    paid_over_fees, over_pool = 0.0, 0.0
+    for _ in range(200):  # one account over 60 days, alone in the skill pool
+        days = 60
+        fees = [rng.random() * 800 for _ in range(days)]
+        profits = [rng.gauss(100, 900) for _ in range(days)]
+        paid = 0.0
+        for d in range(days):
+            lo = max(0, d + 1 - P.week_days)
+            f = sum(fees[lo : d + 1])
+            score = week_score(profits[lo : d + 1], f / P.builder_fee_rate, f, P).score_usd
+            limit = score / P.week_days
+            alloc = allocate({"v": 1.0}, {"s": score}, 1.0, P, skill_limits={"s": limit})
+            paid += alloc.skill_pays.get("s", 0.0)
+            over_pool = max(over_pool, abs(alloc.paid_alpha - A), alloc.skill_pool - P.skill_share * A)
+        paid_over_fees = max(paid_over_fees, paid / sum(fees))
+    check("a skill reward never exceeds the builder fees paid", paid_over_fees <= 1, f"most {paid_over_fees:.2f}")
+    check("the whole pool is paid and the skill part stays within 20%", over_pool < 1e-6)
+    low = P.week_min_volume_usd - 1
+    check("under $3M there is no score", week_score([100.0] * 7, low, 1350.0, P).score_usd == 0)
+    check("one winning day alone gives no score", week_score([0.0] * 6 + [900.0], 3e6, 1350.0, P).score_usd == 0)
+
+
 def swap_pool() -> None:
     print("6. The swap pool (section 17): first, at most what the swaps earned and 20%; nothing burned")
     on = replace(P, swap_from="2026-01-01")
@@ -185,6 +211,7 @@ def main() -> int:
         luck_weight,
         agent_bonus,
         swap_pool,
+        skill_week,
     ):
         f()
         print()

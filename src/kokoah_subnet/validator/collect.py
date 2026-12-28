@@ -1113,9 +1113,12 @@ async def collect_and_score(
         read_state: dict[str, Any] | None = None
         try:
             read_state = await hl.account_state(address)
-        except Exception as exc:  # noqa: BLE001 - no account value today: the return series has a gap, nothing else
+        except Exception as exc:
             errors[hk] = f"account state: {str(exc)[:160]}"
             store.put_error(day, hk, address, "account state", str(exc))
+            # like the history: one failed read must not leave the skill week a day short (spec 7b)
+            if not past_deadline:
+                raise RuntimeError(f"account state of {address} unavailable: {exc}") from exc
         later = await fills_since_end(hk, address, read_state) if read_state is not None else None
         # the exchange keeps an address's latest FILLS_KEPT fills: when the day's fills and those since it ended reach
         # that many, part of the day's own history may be gone from what this validator read, and with it what the
@@ -1126,7 +1129,7 @@ async def collect_and_score(
         # did not. It cannot see what was dropped, so it never counts a profit it could not check. Nor does one that
         # could not read the fills since (past the deadline): it cannot tell
         seen = len(public) + len(later or [])
-        unread = read_state is not None and later is None
+        unread = later is None
         cut = seen >= FILLS_KEPT or unread
         if cut:
             store.put_note(
@@ -1136,10 +1139,9 @@ async def collect_and_score(
                 + ": the exchange may no longer hold all of the day's, so its profit is not counted (a loss is)",
             )  # fmt: skip
         try:
-            if read_state is None:
-                raise RuntimeError("no account state")
-            state = read_state
-            live = float(state["marginSummary"]["accountValue"])
+            # past the deadline without it, the exchange's recorded points still give the day (`unread`: only a loss)
+            margin = read_state["marginSummary"] if read_state is not None else None
+            live = float(margin["accountValue"]) if margin is not None else None
             try:
                 updates = await hl.ledger_updates(address, start_ms, end_ms)
             except Exception as exc:  # noqa: BLE001 - the ledger is kept for the record; the return does not use it
@@ -1165,18 +1167,18 @@ async def collect_and_score(
                     day,
                     change.value_end,
                     flows,
-                    raw=state.get("marginSummary"),
+                    raw=margin,
                     offmarket_pnl=held_back,
                     known=return_known,
                     offmarket_moves=moves.items(),
                 )
-            else:
+            elif live is not None:
                 store.put_equity(
                     address,
                     day,
                     live,
                     0.0,
-                    raw=state.get("marginSummary"),
+                    raw=margin,
                     offmarket_pnl=offmarket,
                     known=False,
                     offmarket_moves=moves.items(),
@@ -1258,6 +1260,7 @@ async def collect_and_score(
         except Exception as exc:  # noqa: BLE001 - no stake read: recorded as 0 (stake does not affect pay)
             errors[hk] = f"stake: {str(exc)[:160]}"
             store.put_error(day, hk, address, "stake", str(exc))
+        week_notional, week_fees = store.credited_week(hk, day, params.week_days - 1, after=joined_day[hk])
         miners.append(
             MinerInputs(
                 hotkey=hk,
@@ -1276,6 +1279,9 @@ async def collect_and_score(
                 registered_block=registered_block.get(hk),
                 credited_notional_prior_usd=store.credited_notional(hk, day, params.skill_volume_days - 1),
                 agent_verified=bool(agent_status.get(hk, False)),
+                week_profits_usd=store.daily_profits(address, params.week_days, day, after=joined_day[hk]),
+                week_notional_prior_usd=week_notional,
+                week_fees_prior_usd=week_fees,
             )
         )
 
@@ -1459,6 +1465,9 @@ async def collect_and_score(
                 "entry_pass": r.entry_pass,
                 "agent_verified": r.agent_verified,
                 "skill_pool_reason": r.skill_pool_reason,
+                "week_profit_usd": r.week_profit_usd,
+                "week_fees_usd": r.week_fees_usd,
+                "week_score_usd": r.week_score_usd,
                 "pay_usd": r.pay_alpha * price_usd,
                 "exchange_taker_bps": rates_of.get(r.address, (None, None))[0],
                 "exchange_maker_bps": rates_of.get(r.address, (None, None))[1],

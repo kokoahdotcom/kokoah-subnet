@@ -455,6 +455,7 @@ def test_penalties_from_before_step_12_become_one_row_per_report(tmp_path: Path)
         "15: equity.offmarket_moves",
         "16: miner_days.legacy_credit",
         "17: explorer_txs and recording_gaps (new tables, made by create_all)",
+        "18: miner_days: the skill week",
     ]
     s.put_penalty("0xaa", 35, "2026-10-21", "hk", "mirrored 60%")
     assert s.penalties(5, before_day="2026-10-21") == {"0xaa": 30} and s.penalties(5) == {"0xaa": 35}
@@ -477,6 +478,7 @@ def test_step_13_adds_the_join_day_to_an_existing_record(tmp_path: Path) -> None
         "15: equity.offmarket_moves",
         "16: miner_days.legacy_credit",
         "17: explorer_txs and recording_gaps (new tables, made by create_all)",
+        "18: miner_days: the skill week",
     ]
     s.put_miner_days("2026-10-21", [{"hotkey": "hk", "address": "0xa", "joined_day": "2026-09-30"}])
     assert s.miner_days("hk")[0]["joined_day"] == "2026-09-30"
@@ -669,3 +671,62 @@ def test_a_day_whose_profit_does_not_count_counts_only_a_loss(tmp_path: Path) ->
     # scored with a profit of 100 held back (a thin day); the points read later show 135
     s.put_equity("0xA", day, 20_000.0, -100.0, offmarket_pnl=100.0, offmarket_moves=())
     assert s.dated_returns("0xA", 5) == {day: 0.0}
+
+
+def test_the_skill_week_reads_only_its_days_since_joining(tmp_path: Path) -> None:
+    s = Store(tmp_path / "v.sqlite")
+    for day, notional, fee in (("2026-12-24", 9e6, 4000.0), ("2026-12-25", 1e6, 450.0), ("2026-12-30", 2e6, 900.0)):
+        s.put_miner_days(
+            day, [{"hotkey": "hk", "address": "0xa", "credited_notional": notional, "credited_credit": fee}]
+        )
+    assert s.credited_week("hk", "2026-12-31", 6) == (3e6, 1350.0)  # 12-25 to 12-30: 12-24 is too old
+    assert s.credited_week("hk", "2026-12-31", 6, after="2026-12-25") == (2e6, 900.0)
+    assert s.credited_week("other", "2026-12-31", 6) == (0.0, 0.0)
+
+
+def test_daily_profits_take_the_recorded_profit_and_never_guess_a_day(tmp_path: Path) -> None:
+    from kokoah_subnet.mechanism import DEFAULT
+
+    s = Store(tmp_path / "v.sqlite")
+    s.put_equity("0xA", "2026-12-26", 1_000.0, 0.0, offmarket_moves=())
+    s.put_equity("0xA", "2026-12-27", 1_600.0, 500.0, offmarket_moves=())  # no points: 500 moved in, 100 made
+    s.put_equity("0xA", "2026-12-28", 1_550.0, 0.0, offmarket_moves=())
+    # 12-29 is missing, so neither it nor the day after it is known without recorded points
+    s.put_equity("0xA", "2026-12-30", 1_700.0, 0.0, offmarket_moves=())
+    day = "2026-12-31"
+    s.put_equity_points("0xA", DEFAULT.value_window, [(_ms(day, 0), 1_700.0), (_ms(day, 24), 1_940.0)], day)
+    s.put_equity_points("0xA", profit_key(day), [(_ms(day, 0), 0.0), (_ms(day, 24), 240.0)], day)
+    s.put_equity("0xA", day, 1_940.0, 0.0, offmarket_moves=())
+    assert s.daily_profits("0xA", 7, day) == [None, None, pytest.approx(100.0), pytest.approx(-50.0), None, None, 240.0]
+    assert s.daily_profits("0xA", 7, day, after="2026-12-30") == [240.0]
+    assert s.daily_profits("0xA", 7, day, after=day) == []
+
+
+def test_a_profit_held_back_counts_only_as_a_loss(tmp_path: Path) -> None:
+    from kokoah_subnet.mechanism import DEFAULT
+
+    s = Store(tmp_path / "v.sqlite")
+    for day, made in (("2026-12-29", 300.0), ("2026-12-30", -80.0)):
+        s.put_equity_points("0xA", DEFAULT.value_window, [(_ms(day, 0), 5e3), (_ms(day, 24), 5e3 + made)], day)
+        s.put_equity_points("0xA", profit_key(day), [(_ms(day, 0), 0.0), (_ms(day, 24), made)], day)
+        s.put_equity("0xA", day, 5e3 + made, 0.0, offmarket_pnl=300.0, offmarket_moves=())
+    assert s.daily_profits("0xA", 2, "2026-12-30") == [0.0, pytest.approx(-80.0)]
+
+
+def test_step_18_adds_the_skill_week_to_an_existing_record(tmp_path: Path) -> None:
+    from sqlalchemy import text
+
+    path = tmp_path / "old.sqlite"
+    old = Store(path)
+    old.put_miner_days("2026-12-27", [{"hotkey": "hk", "address": "0xa", "credited_notional": 5.0}])
+    with old._engine.begin() as c:  # a record from before the skill week
+        for column in ("week_profit_usd", "week_fees_usd", "week_score_usd"):
+            c.execute(text(f"ALTER TABLE miner_days DROP COLUMN {column}"))
+        c.execute(text("UPDATE meta SET value = '17' WHERE key = 'schema_version'"))
+    old.close()
+    s = Store(path)
+    assert s.migrations_applied == ["18: miner_days: the skill week"]
+    s.put_miner_days("2026-12-29", [{"hotkey": "hk", "address": "0xa", "week_score_usd": 1350.0}])
+    rows = {r["day"]: r for r in s.miner_days("hk")}
+    assert rows["2026-12-29"]["week_score_usd"] == 1350.0
+    assert rows["2026-12-27"]["credited_notional"] == 5.0 and rows["2026-12-27"]["week_score_usd"] is None

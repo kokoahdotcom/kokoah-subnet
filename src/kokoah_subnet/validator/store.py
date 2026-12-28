@@ -359,6 +359,43 @@ class Store:
             ).scalar()
         return float(total or 0.0)
 
+    def credited_week(self, hotkey: str, day: str, days: int, after: str | None = None) -> tuple[float, float]:
+        """The hotkey's credited perpetual notional and credited builder fees over the `days` calendar days before
+        `day`, only of days after `after` when given."""
+        start = _days_before(day, days)
+        c_ = S.miner_days.c
+        query = select(
+            func.coalesce(func.sum(c_.credited_notional), 0.0), func.coalesce(func.sum(c_.credited_credit), 0.0)
+        ).where(c_.hotkey == hotkey, c_.day >= start, c_.day < day)
+        if after is not None:
+            query = query.where(c_.day > after)
+        with self._engine.connect() as c:
+            notional, fees = c.execute(query).one()
+        return float(notional), float(fees)
+
+    def daily_profits(self, address: str, days: int, through: str, after: str | None = None) -> list[float | None]:
+        """The account's profit after fees on each of the last `days` calendar days up to `through`, oldest first,
+        only of days after `after` when given: from the exchange's recorded points, as `returns` reads them. None for
+        a day whose profit is not known (never estimated)."""
+        window = [_days_before(through, i) for i in range(days - 1, -1, -1)]
+        wanted = [d for d in window if after is None or d > after]
+        rows = self._equity_rows(address, days + 1, through)
+        moves = {d: (m if m is not None else []) for d, _, _, o, k, m in rows if k and (m is not None or o == 0.0)}
+        timed = self._day_twrs(address, moves)
+        known: dict[str, float] = {}
+        before: tuple[str, float, bool] | None = None
+        for d, value, flows, held_back, k, _ in rows:
+            t = timed.get(d)
+            if t is not None:
+                # profit held back (a day whose profit does not count): only a loss counts
+                held = held_back - sum(x for _, x in moves[d])
+                known[d] = min(0.0, t.profit) if held > 1e-9 else t.profit
+            elif k and before is not None and before[2] and _next_day(before[0]) == d:
+                if d != DEFAULT.whole_value_from:  # a day without recorded points: the whole day at once
+                    known[d] = value - before[1] - flows - held_back
+            before = (d, value, k)
+        return [known.get(d) for d in wanted]
+
     def dated_returns(
         self, address: str, days: int, through: str | None = None, after: str | None = None
     ) -> dict[str, float]:

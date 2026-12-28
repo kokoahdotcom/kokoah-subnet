@@ -35,6 +35,11 @@ def _add_column(table: str, column: str, sql_type: str) -> Step:
     return run
 
 
+def _add_week(c: Connection, is_postgres: bool) -> None:
+    for column in ("week_profit_usd", "week_fees_usd", "week_score_usd"):
+        _add_column("miner_days", column, "double precision")(c, is_postgres)
+
+
 def _hide_run_passwords(c: Connection, is_postgres: bool) -> None:
     """Runs recorded before the password was hidden: hide it in their stored settings too."""
     from sqlalchemy.engine import make_url
@@ -187,6 +192,7 @@ STEPS: list[tuple[int, str, Step]] = [
     (15, "equity.offmarket_moves", _add_column("equity", "offmarket_moves", "json")),
     (16, "miner_days.legacy_credit", _add_column("miner_days", "legacy_credit", "double precision")),
     (17, "explorer_txs and recording_gaps (new tables, made by create_all)", lambda c, is_postgres: None),
+    (18, "miner_days: the skill week", _add_week),
 ]
 
 

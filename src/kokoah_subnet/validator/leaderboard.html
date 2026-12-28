@@ -140,7 +140,7 @@ is what the chain actually paid each hotkey, read from the metagraph every epoch
         else if (r.avg_equity_usd == null) flags.push('<span class="pill warn">equity unknown</span>');
         else flags.push('<span class="pill warn">equity ' + fmt.usd(r.avg_equity_usd) + ' &lt; $' + Math.round(((latest && latest.min_equity_usd) || 10000) / 1000) + 'k</span>');
       }
-      if (!r.gates_pass) flags.push('<span class="pill warn">gates</span>');
+      if (!r.gates_pass && r.week_score_usd == null) flags.push('<span class="pill warn">gates</span>');
       if (r.agent_verified) flags.push('<span class="pill good">agent</span>');
       else if (r.entry_pass) flags.push('<span class="pill good">skill pool</span>');
       return `<tr><td class="l">${i + 1}</td><td class="l"><span class="addr" title="${r.hotkey}">${fmt.short(r.address)}</span></td>

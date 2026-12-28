@@ -212,6 +212,10 @@ miner_days = Table(
     Column("agent_verified", Boolean),
     Column("copy_group", Text),  # no longer written (each account is weighed on its own record)
     Column("skill_pool_reason", String(64)),
+    # the skill week (spec 7b)
+    Column("week_profit_usd", Float),
+    Column("week_fees_usd", Float),
+    Column("week_score_usd", Float),
 )
 
 # the smoothed state after each day (history, not only the latest)

@@ -4,7 +4,8 @@ Once the swap track is on, the swap pool comes first: `W = min(swap_share_max ×
 scored swaps earned, shared by swap score. The rest of the day's miner emission `A` (all of it while the track is
 off) is split into a volume pool (`volume_share`, shared by the eligible volume weights) and a skill pool
 (`skill_share`, shared by skill weight). Nothing is capped and nothing is burned: when nobody has a skill weight the
-skill pool joins the volume pool, and only the part nobody has any weight for goes to the fallback hotkey.
+skill pool joins the volume pool, and only the part nobody has any weight for goes to the fallback hotkey. From
+`weekly_skill_from` on (section 7b) each skill reward has a limit, and what the limits leave joins the volume pool.
 """
 
 from __future__ import annotations
@@ -49,6 +50,14 @@ def _share(pool: float, weights: Mapping[str, float]) -> dict[str, float]:
     return {k: pool * v / total for k, v in positive.items()} if total > 0 else {}
 
 
+def _share_within(pool: float, weights: Mapping[str, float], limits: Mapping[str, float]) -> dict[str, float]:
+    """`limits` in full while the pool covers them all; otherwise the pool by weight, nobody above its limit."""
+    limits = {k: v for k, v in limits.items() if v > 0 and weights.get(k, 0.0) > 0}
+    if sum(limits.values()) <= pool:
+        return limits
+    return {k: min(v, limits[k]) for k, v in _share(pool, {k: weights[k] for k in limits}).items()}
+
+
 def allocate(
     volume_weights: Mapping[str, float],
     skill_weights: Mapping[str, float],
@@ -57,10 +66,12 @@ def allocate(
     pool_alpha: float | None = None,
     swap_scores: Mapping[str, float] | None = None,
     swap_emission_alpha: float = 0.0,
+    skill_limits: Mapping[str, float] | None = None,
 ) -> Allocation:
     """`volume_weights`: eligible volume weights by hotkey (`day.score_day`); `skill_weights`: skill weights;
     `swap_scores`: the day's swap scores by hotkey and `swap_emission_alpha` what they earned (`E`, section 17),
-    both empty while the swap track is off."""
+    both empty while the swap track is off; `skill_limits`: the most alpha each skill reward may be (section 7b), None
+    before `weekly_skill_from`."""
     whole = params.miner_pool_alpha if pool_alpha is None else pool_alpha
     swap_pool, swap_pays, earned = 0.0, {}, 0.0
     if swap_scores and swap_emission_alpha > 0 and any(v > 0 for v in swap_scores.values()):
@@ -68,6 +79,15 @@ def allocate(
         swap_pays = _share(min(params.swap_share_max * whole, swap_emission_alpha), swap_scores)
         swap_pool = sum(swap_pays.values())
     pool = whole - swap_pool  # the trading pool: split exactly as without the swap track
+    if skill_limits is not None:
+        skill_pays = _share_within(pool * params.skill_share, skill_weights, skill_limits)
+        skill_pool = sum(skill_pays.values())
+        volume_pays = _share(pool - skill_pool, volume_weights)
+        volume_pool = pool - skill_pool if volume_pays else 0.0
+        burn = pool - skill_pool - volume_pool
+        return Allocation(
+            whole, price_usd, volume_pool, skill_pool, volume_pays, skill_pays, burn, swap_pool, swap_pays, earned
+        )
     has_volume = any(v > 0 for v in volume_weights.values())
     has_skill = any(v > 0 for v in skill_weights.values())
     skill_pool = pool * params.skill_share if has_skill else 0.0

@@ -75,7 +75,7 @@ def test_worked_example_two_pools() -> None:
     states = {"hkA": established(A, 0.65), "hkB": established(B, 0.0)}
     flat = [0.01, -0.01] * 45
     inputs = DayInputs(
-        day_index=100, price_usd=5.0, fills=fills, states=states,
+        day_index=60, price_usd=5.0, fills=fills, states=states,
         miners=[miner("hkA", A, strong_record(1)), miner("hkB", B, flat)],
     )  # fmt: skip
     res = score_day(inputs, DEFAULT)
@@ -90,7 +90,7 @@ def test_worked_example_two_pools() -> None:
     assert sum(w.values()) == pytest.approx(1.0) and "burn" not in w
     assert sum(to_u16(w).values()) == 65535
     last_day, last_pay = res.states["hkA"].paid_days[-1]
-    assert last_day == 100 and last_pay == pytest.approx(ra.pay_alpha)
+    assert last_day == 60 and last_pay == pytest.approx(ra.pay_alpha)
 
 
 def test_agent_bonus_is_ten_percent_more_skill_weight() -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-SPEC_VERSION = "7.2"
+SPEC_VERSION = "7.3"
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,17 @@ class Params:
     record_start_weight: float = 0.8  # skill weight x this at entry_min_days, rising evenly to 1 at entry_days
     entry_psr: float = 0.95  # must reach this (benchmark `psr_benchmark`)
     agent_bonus: float = 0.10  # skill weight x (1 + bonus) for a verified sealed-machine agent account
-    # activity gates (section 9): for the skill pool
+    # from `weekly_skill_from` on (spec 7.3, section 7b): the skill pool reads the last `week_days` days alone, never an
+    # older one. A miner takes part with at least `week_min_volume_usd` of credited perpetual notional and a profit
+    # after fees in them; its score is the smaller of that profit and the builder fees it paid in them, and a day pays
+    # at most a `week_days`-th of the score. What the skill pool does not pay joins the volume pool. The entry test,
+    # the skill score, the record's length and the activity gates no longer decide anything. Every validator switches
+    # on that day, whenever it updated
+    weekly_skill_from: str = "2026-12-29"
+    week_days: int = 7
+    week_min_volume_usd: float = 3_000_000.0
+    week_best_day_share: float = 0.5  # the best day is at most this share of the profit that counts
+    # activity gates (section 9): for the skill pool before `weekly_skill_from`
     gate_days: int = 30
     gate_round_trips: int = 10
     gate_active_days: int = 7
@@ -149,6 +159,8 @@ class Params:
             raise ValueError("skill_volume_cap_usd must be positive and agent_bonus non-negative")
         if not 0.5 < self.entry_psr < 1 or not self.psr_min_days <= self.entry_min_days <= self.entry_days:
             raise ValueError("entry_psr must be in (0.5, 1) and psr_min_days <= entry_min_days <= entry_days")
+        if self.week_days < 1 or self.week_min_volume_usd < 0 or not 0 < self.week_best_day_share < 1:
+            raise ValueError("the skill week needs a day, a non-negative volume and a best-day share in (0, 1)")
         if not 0 < self.record_start_weight <= 1:
             raise ValueError("record_start_weight must be in (0, 1]")
         if (
@@ -203,6 +215,10 @@ class Params:
     def recorded_proof(self, day: str) -> bool:
         """Whether `day` is scored from the histories and recorded orders alone, at a fixed hour (spec 7.2)."""
         return day >= self.recorded_proof_from
+
+    def weekly_skill(self, day: str) -> bool:
+        """Whether `day`'s skill pool reads the last seven days alone (spec 7.3, section 7b)."""
+        return day >= self.weekly_skill_from
 
     @property
     def swap_most_per_usd(self) -> float:
