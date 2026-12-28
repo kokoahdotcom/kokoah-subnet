@@ -233,7 +233,7 @@ All times are UTC.
    that were open by then need a stricter proof. The recorder runs beside the loop and never holds up the weights,
    and forgets what is older than 45 days. A validator records from the moment it runs, so keep it running: a
    validator down for a while during heavy trading may count less of a busy account's day than the others.
-4. **Scoring.** Eligibility, fee credit, skill, the entry test, agent verification, the swap pool and the two
+4. **Scoring.** Eligibility, fee credit, the skill week, agent verification, the swap pool and the two
    trading rewards, exactly as the specification states. The day's artifact (every miner's figures) is stored.
 
    **The swap track** (spec §17, from the day after its start day). Each day also pays the day before's swaps, at
@@ -319,10 +319,11 @@ request limit. Publishing lets miners and other validators compare figures with 
 Set `--start-day` to a day within the last three days: the exchange keeps minute prices for about three and a half
 days, and on a day scored later this validator's record counts none of the builder fills (perpetual, and spot from
 2026-11-27) and knows no
-day's return (no skill credit that day). The same holds after an outage, so keep the validator running and let it
+day's profit (no skill reward for the accounts it scores that day, nor while the day is inside their last seven). The same holds after an outage, so keep the validator running and let it
 catch up within three days. From the start day on, the validator scores every day in order and builds its record
 day by day; each account's earlier daily values are backfilled from the exchange when the account is first scored
-(they show on the account's record; the skill test reads only the days after its link).
+(they show on the account's record; the skill reward reads only the days after its link).
+The seven days' volume and fees come from this validator's own record, so for its first days it may give no skill reward.
 
 ## 11. Upgrades
 

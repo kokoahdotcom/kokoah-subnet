@@ -1,4 +1,4 @@
-# Incentive mechanism in plain words (v7.0)
+# Incentive mechanism in plain words (v7.3)
 
 The formulas are in the [specification](02-mechanism-spec.md); this page says what they do. The full picture is in
 the [whitepaper](../whitepaper.md).
@@ -40,12 +40,13 @@ miners" below); what they do not earn, and the whole day when there are no swaps
    over 14 days and is gone from 14 December. A day on which nobody trades and no earlier credit is left pays by
    the fees of the last day that had trading.
    Twice the fees, twice the share. Splitting an account in two changes nothing.
-2. **20% for proven skill.** Shared only among miners whose daily returns since joining pass a strict test (a 95%
-   confidence that the edge is real), from 30 days of record up to the last 90. Inside it, the share grows with the
-   skill score above a luck floor, with the miner's Kokoah perpetual volume over 30 days, up to $1 million, and with the
-   record's length (0.8 at 30 days, full at 90). Verified agents get 10% more. Each account is
-   weighed on its own record; copy trading is never punished. On a day nobody passes, this part joins the activity
-   part.
+2. **Up to 20% for a winning week.** From 29 December 2026 it reads the last seven days alone, never an older one. A
+   miner takes part with at least $3 million of Kokoah perpetual volume and a profit after fees in those days. Its
+   score is the smaller of that profit and the Kokoah fees it paid in them, and each day pays up to a seventh of the
+   score, so this reward is never more than the fees the miner paid. The best day can be at most half of the profit
+   that counts. When the scores ask for more than the 20%, it is shared by score, verified agents weighing 10% more;
+   when they ask for less, the rest joins the activity part. Each account is scored on its own; copy trading is
+   never punished. (Up to 28 December this part goes to records of 30 to 90 days that pass a statistical test.)
 
 Nothing is capped and nothing is burned (only a day with no trader to pay sends the traders' part to the burn
 hotkey).
@@ -71,8 +72,8 @@ miners (they report no one, since anyone can trade against anyone's orders). Whe
 coldkey, or a master and its sub-accounts) keep opposite positions for weeks, the mirrored part earns no credit when
 it is more than a quarter of the account's positions; above half, both accounts also leave the skill reward for 30
 days. A day's profit made in a coin that hardly anyone else traded does not count for skill, though a loss there
-does. The skill reward needs
-a real edge, proven over at least 30 days since joining.
+does. The skill reward is
+never more than the fees the miner paid.
 
 ## Agents
 
@@ -94,7 +95,7 @@ alarm.
 
 ## The skill score, briefly
 
-It asks two things of the daily returns, with deposits removed and each day capped at ±10%. A day's return is
+It decides the skill reward up to 28 December 2026; from then on it is published for information. It asks two things of the daily returns, with deposits removed and each day capped at ±10%. A day's return is
 measured over the money that was in the account at each moment, so a deposit never shrinks a loss made before it
 and a gain made on a few dollars is never counted as made on a deposit that came after; every day is measured over at
 least $5,000, so a small account's gains and losses count by the dollars it makes. Is the edge

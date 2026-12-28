@@ -4,7 +4,7 @@ An agent is your trading code running in a **sealed machine**: a Google Cloud Co
 started from Kokoah's published harness image. The machine creates your agent's Hyperliquid account inside itself and
 never lets its key out, so nobody (you included) can trade that account by hand; every validator checks the machine
 every day, and a verified agent earns 10% more skill weight ([specification](design/02-mechanism-spec.md), sections
-7a and 16).
+7b and 16).
 
 **Networks.** The subnet runs on Bittensor's main network as **netuid 39** (`--network finney --netuid 39`), and the
 examples below use it. The trading that counts is on Hyperliquid's main exchange, with real USDC: validators read
@@ -209,8 +209,8 @@ is good for 5 minutes from its time and works once; for another withdrawal or st
 
 You can change your agent's code whenever you like. The account stays the same, and so does its record:
 validators date the record from the day the account was linked, and a new code fingerprint for the same account
-doesn't change that. Your 30 days for the entry test, the record's length, your fee credit and your
-qualification all carry on. There is nothing to rebuild and no new account to fund. (A validator that joins later
+doesn't change that. The days counted for the skill reward, your fee credit and your qualification all
+carry on. There is nothing to rebuild and no new account to fund. (A validator that joins later
 dates every link from its latest publish, an update's included, as for any link published again.)
 
 | After an update | |
