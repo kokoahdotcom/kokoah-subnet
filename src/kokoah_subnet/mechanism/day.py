@@ -8,7 +8,8 @@ the day, which is the volume weight (§4: from `no_smoothing_from` on, the day's
 the credit smoothed before it; smoothed into `Φ̂` before it); the skill score smoothed into `g` (§7). Then the two
 pools (§5): the volume pool shared by the volume weight among eligible miners, the skill pool shared by skill weight
 among miners that pass its entry rules. From `no_smoothing_from` on, a day without any volume weight pays the volume
-pool by the last day that had trading.
+pool by the last day that had trading. From `weekly_skill_from` on, the skill pool reads the last seven days alone
+(§7b).
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from .skillpool import (
 )
 from .state import MinerState, advance, legacy_credit
 from .swap import swap_emission_alpha
+from .weekly import WeekScore, week_score
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,10 @@ class MinerInputs:
     # skill pool
     credited_notional_prior_usd: float = 0.0  # credited Kokoah notional over the window's earlier days
     agent_verified: bool = False  # a verified sealed-machine agent account (the skill bonus)
+    # the skill week (section 7b): its days after the address joined
+    week_profits_usd: Sequence[float | None] = ()  # each day's profit after fees, today included; None = unknown
+    week_notional_prior_usd: float = 0.0  # credited perpetual notional of its earlier days
+    week_fees_prior_usd: float = 0.0  # credited builder fees of its earlier days
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,10 @@ class MinerRecord:
     agent_verified: bool
     skill_weight: float
     skill_pool_reason: str | None  # why not in the skill pool
+    # the skill week (section 7b); None before `weekly_skill_from`
+    week_profit_usd: float | None  # None from then on too when a day's profit is unknown
+    week_fees_usd: float | None
+    week_score_usd: float | None
     # pay
     volume_pay_alpha: float
     skill_pay_alpha: float
@@ -186,6 +196,7 @@ class _Work:
     v: float
     weight: float
     pool_reason: str | None
+    week: WeekScore | None
 
 
 def score_day(inputs: DayInputs, params: Params) -> DayResult:
@@ -201,6 +212,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
     position_share = mirror_position_share(inputs.positions, params, inputs.owner_group_of)
 
     flat = params.no_smoothing(day)  # the day's credit counts today only (spec 7.1)
+    weekly = params.weekly_skill(day)  # the skill pool reads the last seven days alone (spec 7.3)
     floor = params.min_equity_for(day)  # the scored day's own floor: none from `no_floor_from` on (spec 7.0)
     work: list[_Work] = []
     for m in inputs.miners:
@@ -221,7 +233,7 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
             reason = "average equity unknown" if m.avg_equity_usd is None else "average equity below the minimum"
         # only trades made while eligible earn credit; an ineligible day adds nothing and the smoothing decays
         credited = day_fees(qual.credited, params, m.exchange_rates_bps) if eligible else DayFees.zero()
-        # the skill pool's volume is perpetual volume: a spot fill earns in the volume pool only
+        # the skill pool's volume is perpetual volume; a spot fill's fee still counts in the week's fees (section 7b)
         credited_perp = sum(f.notional for f in qual.credited if is_perp(f.coin)) if eligible else 0.0
         gross = fees.notional + against_bound.get(m.address, 0.0)
         cp_share = against_bound.get(m.address, 0.0) / gross if gross > 0 else 0.0  # recorded: removed, not reported
@@ -250,16 +262,23 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
         )
         fee_hat = (1 - params.smoothing) * state.fee_hat + params.smoothing * credited.total_fee
         # the skill pool
-        psr = entry_psr(m.returns, params)
+        psr = entry_psr(m.returns, params) if not weekly else None
         entry = psr is not None and psr >= params.entry_psr
         s = adjusted_skill(skill, params)
         volume_window = m.credited_notional_prior_usd + credited_perp
         v = volume_factor(volume_window, params)
+        week = None
+        if weekly:
+            volume_window = m.week_notional_prior_usd + credited_perp
+            week = week_score(m.week_profits_usd, volume_window, m.week_fees_prior_usd + credited.credit, params)
+            v = min(1.0, volume_window / params.week_min_volume_usd) if params.week_min_volume_usd > 0 else 1.0
         pool_reason = None
         if not eligible:
             pool_reason = "not eligible today"
         elif zeroed:
             pool_reason = "mirror penalty"
+        elif week is not None:
+            pool_reason = week.reason
         elif not gates:
             pool_reason = "activity gates"
         elif not entry:
@@ -270,16 +289,17 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
             pool_reason = "skill at or below the floor"
         elif v <= 0:
             pool_reason = "no Kokoah volume in the window"
-        weight = (
-            skill_weight(skill, volume_window, m.agent_verified, params, days=record_days(m.returns, params))
-            if pool_reason is None
-            else 0.0
-        )
+        weight = 0.0
+        if pool_reason is None and week is not None:
+            entry = True
+            weight = week.score_usd * (1 + params.agent_bonus if m.agent_verified else 1.0)
+        elif pool_reason is None:
+            weight = skill_weight(skill, volume_window, m.agent_verified, params, days=record_days(m.returns, params))
         work.append(
             _Work(
                 m, state, reset, fees, legacy, new_credit, credited, credited_perp, qual, eligible, reason, mirrored,
                 action.credit_factor, action.zero_multiplier, zeroed, parts, g, skill, gates, rt, ad, phi_hat,
-                fee_hat, cp_share, pos_share, psr, entry, s, volume_window, v, weight, pool_reason,
+                fee_hat, cp_share, pos_share, psr, entry, s, volume_window, v, weight, pool_reason, week,
             )
         )  # fmt: skip
 
@@ -297,7 +317,15 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
     if params.swap_day(day) is not None:  # the day before's swaps; off: the pools are exactly the trading pools
         swap = {hk: v for hk, v in inputs.swap_scores.items() if v > 0}
         earned = swap_emission_alpha(swap, inputs.swap_price_usd, params)
-    allocation = allocate(volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha, swap, earned)
+    limits: dict[str, float] | None = None
+    if weekly:  # a day pays at most a `week_days`-th of the week's score
+        per_day = params.week_days * inputs.price_usd
+        limits = {
+            w.m.hotkey: w.week.score_usd / per_day for w in work if w.week is not None and w.weight > 0 and per_day > 0
+        }
+    allocation = allocate(
+        volume_weights, skill_weights, inputs.price_usd, params, inputs.pool_alpha, swap, earned, limits
+    )
 
     records: list[MinerRecord] = []
     states: dict[str, MinerState] = dict(inputs.states)
@@ -347,6 +375,9 @@ def score_day(inputs: DayInputs, params: Params) -> DayResult:
                 agent_verified=w.m.agent_verified,
                 skill_weight=skill_weights.get(w.m.hotkey, 0.0),
                 skill_pool_reason=w.pool_reason,
+                week_profit_usd=w.week.profit_usd if w.week is not None else None,
+                week_fees_usd=w.week.fees_usd if w.week is not None else None,
+                week_score_usd=w.week.score_usd if w.week is not None else None,
                 volume_pay_alpha=vp,
                 skill_pay_alpha=sp,
                 pay_alpha=vp + sp,

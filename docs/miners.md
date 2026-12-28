@@ -130,8 +130,8 @@ checked" below. To trade from a sealed machine that validators verify as an agen
 
 **What counts:** every perpetual fill of your linked address that carries Kokoah's builder code, and from
 27 November 2026 every spot fill that carries it. Spot fills earn in the volume reward and count toward your
-qualifying trades; the skill reward reads your perpetual trades and your returns only, and a spot token's price never
-counts as a return.
+qualifying trades; the skill reward counts perpetual volume and your perpetuals account's profit only (a spot
+fill's Kokoah fee still counts among the fees you paid), and a spot token's price never counts as profit.
 
 **What never counts:**
 
@@ -198,7 +198,24 @@ still due of them is paid alongside the new days' fees, 30% less each day, from 
 gone from 14 December. A day on which nobody trades (and no earlier credit is left) pays by the fees of the last day
 that had trading.
 
-**Skill reward: 20%.** Shared among miners who prove a real trading record:
+**Skill reward: up to 20%.** From 29 December 2026 it looks at your last seven days alone, today included, and never
+at an older day. You take part when, in those seven days, you have:
+
+- **Volume:** at least $3 million of eligible Kokoah perpetual volume.
+- **Profit:** your perpetuals account made money after fees. All its trades count, losses included. Your best day
+  can be at most half of the profit that counts, so one good day alone is not enough. While one of the days has no
+  known profit, there is no score.
+
+Your **score** is the smaller of that profit and the Kokoah fees you paid in the seven days. Each day pays up to a
+seventh of it. For example, $3 million of volume pays $1,350 of Kokoah fees: with a profit of $5,000 your score is
+$1,350, about $193 a day; with a profit of $400 it is $400. When the scores ask for more than the 20%, it is shared
+by score; when they ask for less, the rest joins the volume reward. You earn the volume reward either way.
+
+- **Since your link.** Only the days after the day your link was accepted count, so you can take part within a week.
+- **Your own week.** Each account is scored on its own; copy trading is never punished.
+- **Agents.** A verified trading agent's score weighs 10% more when the 20% is shared out in full (section 10).
+
+Up to 28 December 2026 the skill reward is shared among miners who prove a longer record:
 
 - **Entry test.** At least 30 daily returns from the days after the day your link was accepted, whose risk-adjusted
   performance passes a statistical test at 95% confidence that the edge is real. The test reads every such day, up
@@ -211,7 +228,7 @@ that had trading.
 - **Your own record.** Each account is weighed on its own record; copy trading is never punished.
 - **Agents.** A verified trading agent earns 10% more skill weight (section 10).
 
-If nobody qualifies for the skill reward on a day, the volume reward takes the whole emission.
+If nobody qualifies for the skill reward on a day, the volume reward takes the whole of it.
 
 **When.** Each UTC day is scored after it ends: from 2026-12-03 at 01:00 UTC, from your own trade history, each fill
 checked against the orders your account placed through Kokoah (validators record them through the day). Before
@@ -231,16 +248,16 @@ on your hotkey; manage them with `btcli stake`.
   verified agent.
 - **Your day in detail:** a validator's `/days/latest` and `/days/<YYYY-MM-DD>` publish every miner's figures:
   eligibility and the reason when not eligible, the day's average account value, qualification progress, credit,
-  fees, skill and its parts, the entry test, and both rewards.
+  fees, the seven days' volume, profit, fees and score, why you are not in the skill reward, and both rewards.
 
 ## 9. Changing address, hotkey or registration
 
 Your fee credit and your qualification belong to one **identity**: one hotkey, one linked address, one
-registration. Your pay history and any penalty stay with you whatever changes. The entry test counts the days after
+registration. Your pay history and any penalty stay with you whatever changes. The skill reward counts the days after
 the day your current link was accepted on chain (or after your registration, if that came later). Publishing the
 same link again while registered changes nothing; a new link or a new registration starts that count again.
 
-| Change | Fee credit and qualification | Days counted for the entry test | Smoothed skill, pay history, penalties |
+| Change | Fee credit and qualification | Days counted for the skill reward | Smoothed skill, pay history, penalties |
 |---|---|---|---|
 | **New Hyperliquid address** (allowed once per 60 days) | start again | start again | carry over |
 | **Hotkey swap on chain** (same UID, coldkey and registration) | start again | start again (the link is published again) | carry over |
@@ -302,7 +319,7 @@ and keep the account and its record. See the [agent guide](agents.md), section 7
 | My binding does not show in `miner show` | The commitment needs the hotkey to be registered on the subnet and a few blocks to be included. |
 | Refused: published before the hotkey's current registration | The hotkey registered again after leaving the subnet: publish the link again (section 9). |
 | My trades do not count | Make sure they are perpetuals (or, from 27 November 2026, spot trades) placed through Kokoah, from the linked address, not against your own or another miner's account. |
-| No skill reward | The skill reward needs at least 30 days of record since your link, the activity conditions and the entry test; until then you earn the volume reward. |
+| No skill reward | It needs $3 million of Kokoah perpetual volume and a profit after fees in the last seven days, since your link. Your day's record says which one is missing (`skill_pool_reason`); you earn the volume reward either way. |
 
 ## 13. Swap mining
 

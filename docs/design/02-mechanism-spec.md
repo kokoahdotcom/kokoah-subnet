@@ -1,9 +1,11 @@
-# Kokoah subnet incentive mechanism: complete specification (v7.2)
+# Kokoah subnet incentive mechanism: complete specification (v7.3)
 
 Self-contained. Every symbol is defined here. The whole miner emission goes to miners every day: 80% shared by the
-builder fees each eligible miner paid that day (§4, §5), 20% shared by skill weight among miners who prove a trading
-record (§7a). Nothing is capped or burned in normal operation. The volume pool pays every miner in proportion to the
-builder fees it pays, and every builder fee funds the buyback (§10, §11). The skill pool is protected against luck
+builder fees each eligible miner paid that day (§4, §5), and up to 20% for miners with a winning week: from
+2026-12-29, at least $3M of volume and a profit after fees in the last seven days, never paid more than the builder
+fees they paid, the rest joining the volume pool (§7b). Before that day the 20% is shared by skill weight among miners
+who prove a trading record (§7a). Nothing is capped or burned in normal operation. The volume pool pays every miner in proportion to the
+builder fees it pays, and every builder fee funds the buyback (§10, §11). Before 2026-12-29 the skill pool is protected against luck
 by an entry test (a probabilistic Sharpe ratio of at least 0.95 over the record since joining, from 30 days up to
 the last 90, a longer record weighing more), a luck floor and a volume participation factor capped at $1M over 30
 days; each account is weighed on its own record.
@@ -68,8 +70,8 @@ builder code count for nothing. **Spot fills count from the UTC day 2026-11-27, 
 builder code also rides on spot orders, where the exchange charges it on sells. From that day a spot fill (pairs like
 `PURR/USDC` or index names like `@107`, tokenized stocks among them) earns credit (§4) and counts toward the
 qualifying trades (§9a), under the same rules as a perpetual fill, its price clipped against the pair's own minute
-candles; before it, spot fills are recorded but never counted. The skill pool reads perpetual fills only: its volume
-factor (§7a) and the activity gates (§9) count perpetual fills, and a spot token's price never counts as a trading
+candles; before it, spot fills are recorded but never counted. The skill pool's volume (§7a, §7b) and
+the activity gates (§9) count perpetual fills only (a spot fill's builder fee counts in the week's fees, §7b), and a spot token's price never counts as a trading
 return (§7), so a spot pair whose minute candles cannot be read leaves its fills uncounted but never the day's return
 unknown. From the same day a spot send between users (`spotTransfer`) links the two like any other transfer (below).
 Every validator applies each day's own rule, whenever it updated. No other platform is ever read.
@@ -235,6 +237,10 @@ The swap pool comes first and takes only what the day before's swaps earned (a s
 miners do not earn stays in the trading pool, which is split exactly as below. One UID can earn all three kinds of
 pay.
 
+From 2026-12-29 each skill reward has a limit and the skill pool is only what is paid within the limits (§7b): `S_d` is
+their sum, at most 0.20 × T_d, and `V_d = T_d − S_d`. With nobody to share the volume pool, what the
+limits leave then goes to the fallback hotkey; the second rule below holds only before that day.
+
 Nobody with skill weight: the skill pool joins the volume pool. Nobody with eligible fees but someone with skill
 weight: the skill pool takes the whole trading pool. Nobody with any weight: the trading pool goes to the fallback
 hotkey (§1), and so does the whole day when no swap scored either.
@@ -300,7 +306,7 @@ g'_i,d  = min( 1 , g_i,d / 0.65 )                         0.65 is a strong trade
 
 No drawdown anywhere. The scale is set so that a strong trader scores 1.
 
-## 7a. The skill pool
+## 7a. The skill pool before 2026-12-29
 
 ```
 s_i = max(0, (g'_i − 0.25) / 0.75)                         skill above the luck floor
@@ -333,11 +339,41 @@ The day is published per miner (`joined_day`). Then:
   back its records are one to seven days apart. The backfill on an address's first scored day therefore covers about
   30 days: it gives the first day its return and the record page its history, not the skill test.
 
+## 7b. The skill pool from 2026-12-29: the last seven days
+
+Only the last seven UTC days are read, the scored day included, and of them only the days after the address joined
+(§7a). No older day decides anything: the entry test, the skill score `g'`, the record's length and the activity gates
+(§9) are not used. Every validator switches on that day, whenever it updated.
+
+```
+V_i     = Σ credited perpetual notional                        (eligible trades only, §9a)
+F_i     = Σ credited builder fees                              (spot fills' included)
+P_i     = Σ p_i,d        p_i,d: the day's profit after fees of the perps account, as §7 records it
+P'_i    = max(0, min(P_i, (P_i − max_d p_i,d) / (1 − 0.5)))    the best day is at most half of what counts
+score_i = min(P'_i, F_i)   when V_i ≥ $3,000,000, else 0       USD
+lim_i   = score_i / 7 / p                                      alpha, p the day's average alpha price
+w_i     = score_i × (1.1 if a verified agent account, §16)
+skill_pay_i = lim_i                                            when Σ_j lim_j ≤ 0.20 × T_d
+            = min(lim_i, 0.20 × T_d × w_i / Σ_j w_j)           otherwise
+```
+
+- **Who takes part.** A miner eligible today (§9a), without a mirror penalty (§3), with a score.
+- **Never more than the fees.** A day's fees are inside seven windows and each pays at most a seventh of them, so over
+  time an account's skill pay is never more than the builder fees it paid.
+- **The profit** is the whole perps account's, trades outside Kokoah and their losses included, deposits and
+  withdrawals removed. A day whose profit is held back (§3) counts only when it is a loss.
+- **An unknown day is never estimated.** While one of the seven days has no known profit, the miner has no score.
+- **Each account on its own.** Accounts that trade alike are each scored on their own: copying is never punished.
+- **The rest joins the volume pool**, on the same day.
+
+The figures are published per miner: `volume_window_usd`, `week_profit_usd`, `week_fees_usd`, `week_score_usd`, and
+`skill_pool_reason` when the miner has no score. The skill score `g'` stays published for information.
+
 ## 8. Stake
 
 Stakes are sampled and recorded for information; they do not affect pay.
 
-## 9. Activity gates (for the skill pool and the leaderboard)
+## 9. Activity gates (for the skill pool before 2026-12-29, and the leaderboard)
 
 Over the last 30 calendar days, today included: at least 10 completed round trips, at least 7 days with a
 builder-code fill (perpetual fills, §3), mean account value at least $100 ($500 before 2026-11-27; over the days whose end-of-day value is the exchange's
@@ -410,8 +446,7 @@ ineligible days, and nothing is paid for them later.
 registration. They start from zero when the bound address changes (migration), when the hotkey is swapped on
 chain, when the hotkey registers again after leaving, and naturally for a new hotkey. What a fresh identity must
 not escape is kept: the pay history and any mirror penalty (which follows the address and the addresses its owner
-controls, §3). The entry test's record starts again with a new link or a new registration (§7a): a fresh identity
-waits 30 days again.
+controls, §3). The days the skill pool reads start again with a new link or a new registration (§7a, §7b).
 
 An ineligible miner takes no part in either pool that day. Every account needs its own registration and its own
 qualification.
@@ -429,8 +464,8 @@ The owner buys back and burns alpha with the collected fees on a cadence of thei
 
 The volume pool pays each eligible miner in proportion to the builder fees it paid that day (§4), so every fee dollar is worth the
 same to every miner, and splitting or merging accounts changes nothing (the pool is linear in fees). Volume between
-two bound accounts and self-matches inside a cluster never count (§3); the skill pool is reserved for a proven edge
-(§7a). Every builder fee paid funds the buyback (§10).
+two bound accounts and self-matches inside a cluster never count (§3); the skill pool needs a profit after
+fees and never pays more than the fees paid (§7b). Every builder fee paid funds the buyback (§10).
 
 ## 12. Parameters
 
@@ -440,16 +475,17 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 | maker credit | 1.0 (the builder fee is charged on maker fills) |
 | smoothing `α` | 0.3, for total fees and skill, and for credit before 2026-11-30 |
 | credit from 2026-11-30 | the day's credit counts on that day only; the credit smoothed before then fades out over 14 days, gone from 2026-12-14; a day without any volume weight pays by the last day that had trading |
-| pools | 80% volume (eligible builder fees of the day), 20% skill (skill weight); an empty skill pool joins the volume pool; no caps; nothing burned unless no miner has weight |
+| pools | 80% volume (eligible builder fees of the day), up to 20% skill; what the skill pool does not pay joins the volume pool; no caps; nothing burned unless no miner has weight |
 | skill score | confidence 60 days (PSR, benchmark Sharpe 0.03, ≥ 10 days), quality 30 days (gain-to-pain, half-life 10 days), blow-ups 60 days; `g'` full at g = 0.65; returns capped ±10% a day |
-| skill pool | luck floor 0.25; volume factor full at $1M of credited Kokoah perpetual notional over 30 days; entry test PSR ≥ 0.95 over the returns since joining, at least 30, the last 90 at most; record weight 0.8 at 30 days rising evenly to 1 at 90; each account on its own record; verified agents ×1.1 |
-| activity gates | ≥ 10 round trips, ≥ 7 active days (perpetual fills), mean equity ≥ $100 ($500 before 2026-11-27; 30 days), for the skill pool |
+| skill pool from 2026-12-29 | the last 7 days since joining; ≥ $3M of credited perpetual notional; score = min(profit after fees, builder fees paid); best day at most half of the counted profit; a day pays at most a seventh of the score; verified agents ×1.1 when the pool is full |
+| skill pool before 2026-12-29 | luck floor 0.25; volume factor full at $1M of credited Kokoah perpetual notional over 30 days; entry test PSR ≥ 0.95 over the returns since joining, at least 30, the last 90 at most; record weight 0.8 at 30 days rising evenly to 1 at 90; each account on its own record; verified agents ×1.1 |
+| activity gates | ≥ 10 round trips, ≥ 7 active days (perpetual fills), mean equity ≥ $100 ($500 before 2026-11-27; 30 days), for the skill pool before 2026-12-29 |
 | eligibility | 3 qualifying trades with ≥ $1,000 of eligible notional (spot too from 2026-11-27), the first two uncredited; no equity floor from 2026-11-27 (before: the day's average account value ≥ $5,000, $10,000 before 2026-11-24) |
 | return floor | every return over at least $5,000 ($10,000 before 2026-11-24) |
 | mirror rules | fills against bound counterparties never count (and report no one); a coin with > 25% of its day volume the address's own: the day's profit not counted, a loss counted; position correlation < −0.8 on ≥ 10 days at the day's end, owner-linked pairs only; exclude > 25%, out of the skill pool > 50% |
 | mark clip | 0.5% |
 | data plane | the address's own fill history, merged with the builder file on the second; history-only fills count when their order is confirmed as the address's own order with Kokoah's builder (explorer); no file 8 h after the day and no builder fee in the bound addresses' histories: scored at once; otherwise no file 12 h after the day: scored from the histories. From 2026-12-03 (7.2): scored 1 h after the day from the histories alone, each fill proven from the address's order transactions recorded through the day; the file only compared |
-| migration | once per 60 days, signed by old address, new address and hotkey; skill smoothing, pay history and penalties carry over, credit and qualification start from zero, the entry test's record starts with the new address |
+| migration | once per 60 days, signed by old address, new address and hotkey; skill smoothing, pay history and penalties carry over, credit and qualification start from zero, the days the skill pool reads start with the new address |
 | agents | sealed machines on Google Cloud Confidential Space running an approved harness image; checked daily by each validator (§16) |
 | swap pool | first from the day's pool: `W_d = min(20% × A_d, E_{d−1})`, the day before's swaps, shared by swap score; nothing of it burned; the first swap pool is the day after the swap track's start day (§17) |
 | swap scores | size × 0.225% × speed (up to 1.5, falling to 1 over 120 s); 0 for a fill more than 2% worse than the pool after the fee, a fee under 0.75%, or a coin validators do not price; 2 USD of emission per scored USD, at the swap day's highest sampled alpha price (at most 0.675% of a trade's size, below its 0.75% fee) |
@@ -461,11 +497,15 @@ two bound accounts and self-matches inside a cluster never count (§3); the skil
 
 ## 13. Worked examples
 
-**Two traders, one with a proven record.** Equal builder fees today. A has 90 days of strong returns and
+**Two traders, one with a winning week (§7b).** Alpha at $1.50. Both traded $3M in seven days and paid $1,350 of
+builder fees, the same each day. A made $5,000 over several days, B lost $1,000. A's score is $1,350: $192.86 a day, 128.6
+alpha. The volume pool is the other 2,823.4 alpha, 1,411.7 each. A is paid 1,540.3 alpha, B 1,411.7; nothing is burned.
+
+**Two traders, one with a proven record (before 2026-12-29).** Equal builder fees today. A has 90 days of strong returns and
 passes the entry test with `s × v` = 0.8 (`r` = 1); B has none. Volume pool: 1,180.8 alpha each. Skill pool: all 590.4 alpha
 to A. A is paid 1,771.2 alpha, B 1,180.8; nothing is burned.
 
-**An agent beside a human.** Two traders pass the entry test with the same `s × v`; one trades through a verified
+**An agent beside a human (before 2026-12-29).** Two traders pass the entry test with the same `s × v`; one trades through a verified
 sealed-machine agent. Skill weights 1.1 and 1.0: the agent takes 52.4% of the skill pool, the human 47.6%; the
 volume pool is split by fees alone.
 
@@ -480,7 +520,7 @@ is the whole 2,952.
 
 A miner's credit, skill and pay history belong to the binding. Migration to a new address is allowed
 once per 60 days by a message signed by the old address, the new address and the hotkey; skill, pay history and
-penalties carry over, while credit and qualification start from zero (§9a) and the entry test's record starts with
+penalties carry over, while credit and qualification start from zero (§9a) and the days the skill pool reads start with
 the new address (§7a). A fresh binding starts from zero. Clusters (§3) cover linked addresses. The chain keeps
 only a hotkey's latest commitment, so a validator enforces the 60-day limit from the bindings it has accepted; a
 validator that starts fresh accepts the current commitment on its signatures alone and converges with the others
@@ -493,7 +533,7 @@ before the hotkey's current registration block never counts again.
 
 - **Deregistered or pruned, same hotkey comes back.** Records are kept by hotkey and pause while the hotkey is
   off the subnet (nothing can be paid to it); they resume when it is registered again, as a fresh identity for
-  credit and qualification (§9a): the new registration must qualify again, and the entry test's record starts at
+  credit and qualification (§9a): the new registration must qualify again, and the days the skill pool reads start at
   the new registration block (§7a). Its binding from the earlier registration no longer counts: it publishes its
   binding again, which is accepted if the address is still free.
 - **Deregistered, a new hotkey binds the same address.** A hotkey that left the subnet releases its address; the
@@ -515,7 +555,7 @@ before the hotkey's current registration block never counts again.
 - **Hotkey swap on chain** (same UID, coldkey and registration block as on the previous scored day, new hotkey):
   the pay history, skill and penalties follow the new hotkey, the credit and qualification do not (the swap is
   recorded in `hotkey_swaps` and applied when the day is scored, so a re-score applies it again); the binding must
-  be published again because the signed line names the hotkey, and the entry test's record starts at that binding. A UID registered again, even by the same coldkey,
+  be published again because the signed line names the hotkey, and the days the skill pool reads start at that binding. A UID registered again, even by the same coldkey,
   is a new registration, not a swap.
 - **Trading before joining.** Fills of a day scored before the binding was accepted are recorded as unbound and
   never pay. The bindings are read when a day is scored and the day's file is scored as a whole, so a binding
@@ -523,7 +563,7 @@ before the hotkey's current registration block never counts again.
   qualification). The account's history from before joining does not count for skill: on the first day an address
   is scored, the exchange's portfolio history (the month windows, each day by its own rule: §9a) backfills daily
   account values; a day without a perps profit point (or after one) has no known money moved and no return. They give that day its
-  return and the record page its history, but the entry test and the skill score read only the days after the
+  return and the record page its history, but the skill pool and the skill score read only the days after the
   binding was accepted (§7a).
 
 ### 14b. Robustness rules
@@ -543,7 +583,8 @@ before the hotkey's current registration block never counts again.
   block's real time. The minute candles of a coin
   the exchange does not list are settled at once the same way, so no trader can hold everyone's day with it, and so
   are those of a day older than the exchange keeps (§3). The other
-  reads (account value, flows, positions, fee rates, stake) fall back. Every failure is recorded.
+  reads (flows, positions, fee rates, stake) fall back. The account's state is waited for until the deadline too; past
+  it, the day is read from the exchange's recorded points alone and only a loss counts. Every failure is recorded.
 - A re-score of a day starts from the state as it was before that day (state history), never from the already
   advanced state.
 - The builder file is fetched again after 06:00 UTC and its hash compared with the one scored; a change is

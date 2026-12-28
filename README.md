@@ -53,7 +53,7 @@ flowchart LR
 | | Share | Earned by |
 |---|---|---|
 | **Volume reward** | 80% | The builder fees each eligible trader paid that day |
-| **Skill reward** | 20% | A proven record: risk-adjusted returns since joining that pass a statistical test once 30 days are known, so luck rarely pays; a longer record, up to 90 days, weighs more |
+| **Skill reward** | up to 20% | A winning week: at least $3 million of Kokoah volume and a profit after fees in the last seven days. Never more than the Kokoah fees the trader paid; what is left joins the volume reward |
 
 - **Eligibility.** An account takes part once it has made three qualifying trades; from 27 November 2026 there is
   no minimum account value.

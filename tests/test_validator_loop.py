@@ -3082,3 +3082,71 @@ async def test_the_days_last_block_from_the_validators_own_node(tmp_path: Path) 
     assert asked and len(asked) < 60
     asked.clear()
     assert await day_end_block(chain, store, DAY, chain._block) == 12_000 and not asked
+
+
+def _week_before(store: Store, hotkey: str, address: str, days: int = 10) -> None:
+    """Each of the `days` before DAY: $1M of perpetual notional, $450 of builder fees and $600 made."""
+    value = 25_000.0 - 600.0 * days
+    for back in range(days, 0, -1):
+        day = (date.fromisoformat(DAY) - timedelta(days=back)).isoformat()
+        value += 600.0
+        store.put_equity(address, day, value, 0.0, offmarket_moves=())
+        store.put_miner_days(
+            day, [{"hotkey": hotkey, "address": address, "credited_notional": 1e6, "credited_credit": 450.0}]
+        )
+
+
+WEEKLY = replace(DEFAULT, weekly_skill_from=DAY)
+
+
+@pytest.mark.parametrize(("joined", "earlier"), [(40, 6), (6, 5), (3, 2), (0, 0)])
+async def test_the_skill_week_reads_six_days_before_since_joining_and_today(
+    tmp_path: Path, joined: int, earlier: int
+) -> None:
+    cfg, store, hl, chain, addr_a, _ = _setup(tmp_path)
+    _bind_days_before(chain, HK_A, joined)
+    _week_before(store, HK_A, addr_a)
+    result = await collect_and_score(cfg, DAY, store, hl, chain, WEEKLY)
+    a = next(r for r in result.records if r.hotkey == HK_A)
+    assert a.volume_window_usd == pytest.approx(earlier * 1e6 + a.credited_perp_notional)
+    assert a.week_fees_usd == pytest.approx(earlier * 450.0 + a.credited.credit)
+    today = store.daily_profits(addr_a, 1, DAY)[0]
+    # the day before DAY is read again from the exchange's points, which made nothing that day
+    made = 600.0 * max(0, earlier - 1)
+    assert today is not None and a.week_profit_usd == pytest.approx(made + (today if joined else 0.0))
+    won = a.volume_window_usd >= 3e6
+    assert won == (joined >= 6) and a.entry_pass == won and (a.skill_pay_alpha > 0) == won
+    row = store.miner_days(HK_A, 1)[0]
+    for name in ("week_profit_usd", "week_fees_usd", "week_score_usd", "volume_window_usd", "skill_pool_reason"):
+        assert row[name] == getattr(a, name)
+    await hl.close()
+
+
+async def test_a_failed_account_state_waits_and_past_the_deadline_the_recorded_day_still_counts(
+    tmp_path: Path,
+) -> None:
+    """Before the deadline the day is tried again; past it the day's profit comes from the exchange's recorded points,
+    where only a loss counts (the fills since the day's end cannot be checked), so the week has no unknown day."""
+    for made, expected in ((5_000.0, 0.0), (-1_000.0, -3_000.0)):  # less the 2,000 moved in off the market
+        sub = tmp_path / str(made)
+        sub.mkdir()
+        cfg, store, hl, chain, addr_a, _ = _setup(sub)
+        _bind_days_before(chain, HK_A, 40)
+        _week_before(store, HK_A, addr_a)
+        PNL_DAY[addr_a] = made
+
+        def failing(request: httpx.Request, a: str = addr_a) -> httpx.Response:
+            body = json.loads(request.content)
+            if body["type"] == "clearinghouseState" and body["user"].lower() == a:
+                return httpx.Response(500, json={})
+            return _info_handler(request)
+
+        hl._client = httpx.AsyncClient(transport=httpx.MockTransport(failing))
+        try:
+            with pytest.raises(RuntimeError, match="account state of .* unavailable"):
+                await collect_and_score(cfg, DAY, store, hl, chain, WEEKLY, now_ts=EARLY)
+            await collect_and_score(cfg, DAY, store, hl, chain, WEEKLY)
+        finally:
+            PNL_DAY.pop(addr_a, None)
+            await hl.close()
+        assert store.daily_profits(addr_a, 7, DAY) == [600.0] * 5 + [0.0, pytest.approx(expected, abs=1e-6)]

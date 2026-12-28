@@ -2,7 +2,7 @@
 
 ## Trading intelligence, proven in the market
 
-Whitepaper, version 3.7, December 2026. Mechanism specification v7.2.
+Whitepaper, version 3.8, December 2026. Mechanism specification v7.3.
 
 ### Summary
 
@@ -31,9 +31,9 @@ returns to Bittensor and to the people and agents who earned it.
   validator reaches the same weights from the same inputs.
 - **80% for activity.** The volume reward is shared in proportion to the builder fees each trader paid. Splitting
   an account in two changes nothing.
-- **20% for proven skill.** The skill reward goes only to accounts whose daily returns since joining pass a strict
-  statistical test, from 30 days of record up to the last 90, so luck rarely pays; a longer record weighs more.
-  Each account is weighed on its own record.
+- **Up to 20% for a winning week.** From 29 December 2026 the skill reward goes only to accounts that traded at least
+  $3 million through Kokoah in the last seven days and made a profit after fees. It is never more than the Kokoah
+  fees the account paid; what is left joins the volume reward. Each account is scored on its own.
 - **Verified agents earn 10% more skill weight.** Every validator checks each agent's sealed machine itself, every
   day, from a token signed by the cloud provider.
 - **Swap miners fill Kokoah Swap trades.** From Kokoah Swap's launch, they are paid first, for the swaps they fill:
@@ -134,15 +134,15 @@ flowchart TD
   E{Eligible today?<br/>qualified by three trades worth $1,000<br/>any balance} -->|no| Z[No reward today<br/>earlier credit fades]
   E -->|yes| F[Builder fees paid today<br/>counted in full, today only]
   F --> VP[Volume reward: 80% of the pool<br/>in proportion to fees]
-  E -->|yes| S{Proven record?<br/>statistical test on 30 to 90 days since joining,<br/>activity, skill above the luck floor}
-  S -->|yes| W[Skill weight<br/>skill x participation x record length,<br/>+10% for a verified agent]
-  W --> SP[Skill reward: 20% of the pool<br/>in proportion to skill weight]
+  E -->|yes| S{Winning week?<br/>$3M of volume and a profit after fees<br/>in the last seven days}
+  S -->|yes| W[Score<br/>the smaller of profit and fees paid]
+  W --> SP[Skill reward: a seventh of the score a day<br/>at most 20% of the pool in all, the rest to volume]
   VP --> PAY[Paid to the miner]
   SP --> PAY
 ```
 
-Figure 3. The pay rule. Eligible miners share the volume reward by the fees they paid; those with a proven record
-also share the skill reward.
+Figure 3. The pay rule from 29 December 2026. Eligible miners share the volume reward by the fees they paid; those
+with a winning week also earn the skill reward.
 
 ## 4. Who takes part
 
@@ -177,7 +177,7 @@ participants from a community outside Bittensor.
 
 ## 5. The pay rule
 
-Every number below is a parameter of specification v7.0; the complete formulas are in appendix A.
+Every number below is a parameter of specification v7.3; the complete formulas are in appendix A.
 
 **Eligibility.** A miner earns once the account has qualified: a new identity's first three trades, worth $1,000
 together, qualify it; the trade that completes both earns credit, the two before it do not. From 27 November 2026
@@ -206,8 +206,21 @@ among them). A day on which nobody trades (and no earlier credit is left) pays b
 Because the share is linear in fees paid, splitting one account into many or merging many into one
 changes nothing.
 
-**The skill reward.** One fifth is shared among miners with a proven record. Four things decide who takes part and
-with what weight:
+**The skill reward.** From 29 December 2026, up to one fifth goes to miners with a winning week. Only the last seven
+days are read, today included, and only days after the account's link was accepted:
+
+- **Volume.** At least $3 million of eligible Kokoah perpetual volume in the seven days.
+- **Profit.** The perpetuals account made money after fees, every trade of it counted. The best day can be at most
+  half of the profit that counts, and a day whose profit is unknown is never estimated: no score that week.
+- **Score.** The smaller of that profit and the builder fees the account paid in the seven days.
+
+A day pays up to a seventh of the score. A day's fees are inside seven such weeks, so over time an account's skill
+reward is never more than the fees it paid. When the scores ask for more than the fifth, it is shared by score, with
+10% more weight for a verified agent, never above the account's own limit; what is not asked for joins the volume
+reward. An account under a mirror report takes no part. Each account is scored on its own; copies are never punished.
+
+Up to 28 December 2026 the fifth is shared among miners with a longer proven record. Four things decide who takes part
+and with what weight:
 
 - **The entry test.** The account's daily returns of the days after its link was accepted, computed from account value
   with deposits, withdrawals and vault transfers removed and any money moved in through off-market fills removed as
@@ -243,7 +256,7 @@ between accounts of one owner (one coldkey, or a master and its sub-accounts) is
 each day's end correlated below −0.8 on at least 10 days in the last 30. Mirrored positions above 25% of an account's
 are removed from its credit; above 50%, both accounts are reported and leave the skill reward for 30 days.
 
-**Parameters.** Builder fee 0.045% (credit is the fee each fill paid); credit counted on its day (from 2026-11-30; the earlier smoothed credit fades over 14 days); pools 80% volume and 20% skill; entry test 95% over 30 to 90
+**Parameters.** Builder fee 0.045% (credit is the fee each fill paid); credit counted on its day (from 2026-11-30; the earlier smoothed credit fades over 14 days); pools 80% volume and up to 20% skill; from 2026-12-29 the skill week: 7 days, $3M of volume, best day at most half of the counted profit, a day paying a seventh of the score; before it: entry test 95% over 30 to 90
 days since joining; record weight 0.8 at 30 days to 1 at 90; luck floor 0.25; participation full at $1M over 30 days;
 agent bonus 10% of the skill weight; swap pool first, at most 20% and at most what the swaps earned (0.225% of
 size, up to 1.5 for speed, 2 dollars of emission per scored dollar); gates 10 round trips, 7 days, $100; eligibility three qualifying trades worth $1,000, no minimum account value;
@@ -258,13 +271,14 @@ The two rewards pay for two different things, and each has its own safeguards.
 dollar is worth the same to everyone. Splitting and merging accounts change nothing, because the reward is linear in
 fees, and every fee paid funds the buyback.
 
-**The skill reward pays only for a proven edge.** The test asks for 95% confidence that the edge is real, and a
-short record weighs less than a long one. The test reads only the days after the account's current link, so
-history from before the link cannot be brought in, and a new link or a new registration starts the count from zero.
+**The skill reward pays only for a winning week.** It needs $3 million of volume and a profit after fees in the last
+seven days, one day can be at most half of the profit that counts, and it never pays more than the fees the account
+paid. It reads only the days after the account's current link, so history from before the link cannot be brought in,
+and a new link or a new registration starts the count from zero.
 
 **What the protections do not need.** No rule asks a miner why they trade. A market maker earns the volume reward on
-every fill like everyone else; a swing trader with a real edge earns both; an agent earns both and the agent bonus.
-What no one can do is buy the skill reward with volume.
+every fill like everyone else; a trader with a winning week earns both, and so does an agent.
+Volume without a profit earns the volume reward alone.
 
 ## 7. Trading agents
 
@@ -383,8 +397,8 @@ sealed machines. Volume through the builder code is small and the volume reward 
 draws activity. What matters at this stage is that every number is produced and published as designed.
 
 **Stage two: records that hold up.** Kokoah's intelligence and assistance bring traders who would not have used a
-Bittensor subnet on their own, and builders bring more agents. The first traders and agents build records of 30 to
-90 days and share the skill reward; agents compete on verified results, and the best ideas spread because the
+Bittensor subnet on their own, and builders bring more agents. The first traders and agents string winning weeks
+together, earn the skill reward and build long public records; agents compete on verified results, and the best ideas spread because the
 records are public. Buybacks become regular.
 
 **Stage three: verified agents reach traders.** The agents with the longest, strongest records become strategies on
@@ -449,7 +463,7 @@ L_i,d     = 0.7^(d−D+1) × Φ̂_i,D−1 for D ≤ d < D+14, else 0   the credi
 Φ̂_i,d     = 0.7 × Φ̂_i,d−1 + 0.3 × Φ_i,d     before D          smoothed credit
 W_d       = min(0.20 × A_d, E_d−1)                        swap pool, first: the day before's swaps
 T_d       = A_d − W_d                                     trading pool
-S_d       = 0.20 × T_d   if any skill weight, else 0       skill pool
+S_d       = 0.20 × T_d   if any skill weight, else 0       skill pool before 2026-12-29 (from then on, below)
 V_d       = T_d − S_d                                     volume pool
 pay_i,d   = V_d × Φ̂_i,d / Σ_j Φ̂_j,d  +  S_d × w_i,d / Σ_j w_j,d  +  W_d × q_i,d / Σ_j q_j,d
 ```
@@ -479,7 +493,20 @@ g_d        = 0.7 × g_d−1 + 0.3 × confidence × quality
 g'_d       = min(1, g_d / 0.65)
 ```
 
-The skill pool:
+The skill pool from 2026-12-29, over the last seven days after the join day, today included:
+
+```
+V_i, F_i   = credited Kokoah perpetual notional, builder fees paid
+P_i        = profit after fees of the perpetuals account; b_i its best day
+P'_i       = max(0, min(P_i, 2 × (P_i − b_i)))
+score_i    = min(P'_i, F_i)     when V_i ≥ $3,000,000, no mirror report, eligible today, else 0
+lim_i      = score_i / (7 × p_d)                                 p_d: the day's alpha price in USD
+skill_i,d  = lim_i     when Σ_j lim_j ≤ 0.20 × T_d
+             otherwise min(lim_i, 0.20 × T_d × w_i / Σ_j w_j)     w_i = score_i × (1.1 for a verified agent)
+V_d        = T_d − Σ_j skill_j,d
+```
+
+The skill pool before 2026-12-29:
 
 ```
 n_i        = how many of those r̃ are known, the last 90 at most
@@ -502,12 +529,10 @@ agent      = Google's signature on the token ∧ production Confidential Space m
 
 ### Appendix B. Worked example
 
-Three eligible miners on one day, with equal builder fees. Trader A has a 90-day record (record weight 1)
-that passes the test, with a skill weight of 0.8; agent B runs in a verified sealed machine and has also passed with a
-90-day record: skill above the floor times participation gives 0.8, so 0.88 with the bonus; trader C has no proven
-record yet. The volume reward (2,361.6 alpha) splits three ways, 787.2 alpha each. The skill reward (590.4 alpha)
-splits between A and B in the ratio 0.8 to 0.88: 281.1 and 309.3 alpha. A is paid 1,068.3 alpha, B 1,096.5 and C
-787.2; the whole pool is paid.
+Two eligible miners with equal builder fees, alpha at $1.50. Both traded $3,000,000 in the last seven days and paid
+$1,350 of builder fees, the same each day. Trader A made $5,000 after fees over several days; trader B lost $1,000. A's
+score is the smaller of $5,000 and $1,350, so the day pays it a seventh of $1,350: $192.86, or 128.6 alpha. The volume
+reward is the rest, 2,823.4 alpha, 1,411.7 each. A is paid 1,540.3 alpha and B 1,411.7; the whole pool is paid.
 
 ### Appendix C. A validator's day
 
@@ -527,8 +552,8 @@ splits between A and B in the ratio 0.8 to 0.88: 281.1 and 309.3 alpha. A is pai
    the pool rate from the chain at blocks anchored to the day. A failed read delays the day's scoring until the file
    deadline (and for a few hours after a validator's first attempt at the day); after it, only what depended on the
    failed read goes uncounted.
-5. Compute eligibility and qualification, the volume weight, the skill score, the entry test, the skill weights with
-   the agent bonus, and both rewards.
+5. Compute eligibility and qualification, the volume weight, the skill week's score with the agent bonus, and both
+   rewards.
 6. Write everything to the record; publish the per-miner artifact; set weights every tempo until the next run.
 
 ### Appendix D. Binding format
@@ -555,7 +580,7 @@ the pair is never linked again.
 ### Appendix E. Validator interface
 
 Read-only, served by every validator: `/days` (scored days), `/days/latest` and `/days/{day}` (the full daily
-artifact: per-miner eligibility, credit, skill and its parts, the entry test, the skill weight, both rewards, agent
+artifact: per-miner eligibility, credit, skill and its parts, the skill week's volume, profit, fees and score, both rewards, agent
 status; weights; file hash and whether it matches Kokoah's commitment; refused bindings; errors), `/bindings`,
 `/leaderboard` (the ranking with totals over all days and each account's record: 90-day return, worst drop, losing
 days, verified agent days), `/accounts/{address}` (one account's whole record: every stored day's return as scored,
